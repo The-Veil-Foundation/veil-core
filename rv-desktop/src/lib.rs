@@ -3,7 +3,10 @@ pub mod cover;
 pub mod fetch;
 pub mod geodat;
 pub mod logfile;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub mod owner;
+#[cfg(target_os = "macos")]
+#[path = "owner_macos.rs"]
 pub mod owner;
 #[cfg(windows)]
 #[path = "owner_windows.rs"]

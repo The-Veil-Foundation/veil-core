@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "rynet-cli"
 path = "src/cli.rs"
 
+[[bin]]
+name = "veil-core"
+path = "src/veil_core.rs"
+
 [features]
 plugins = ["rv-core/plugins"]
 

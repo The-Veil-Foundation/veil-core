@@ -1,0 +1,529 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
+use std::time::Duration;
+
+use rv_core::engine::{Engine, Options, RoutingMode, tunnel_dns};
+use rv_desktop::{owner, proxy, tun};
+use rv_host::EngineHandler;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Deserialize)]
+struct RunConfig {
+    #[serde(default = "default_log_level")]
+    log_level: String,
+    #[serde(default)]
+    socks_port: u16,
+    #[serde(default)]
+    http_port: u16,
+    #[serde(default)]
+    tun: TunConfig,
+    #[serde(default)]
+    control: ControlConfig,
+    active: String,
+    profiles: HashMap<String, Value>,
+    #[serde(default)]
+    options: Value,
+}
+
+fn default_log_level() -> String {
+    "info".into()
+}
+
+#[derive(Default, Deserialize)]
+struct TunConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_mtu")]
+    mtu: usize,
+    #[serde(default)]
+    ipv4_only: bool,
+}
+
+fn default_mtu() -> usize {
+    1500
+}
+
+#[derive(Default, Deserialize)]
+struct ControlConfig {
+    #[serde(default)]
+    listen: String,
+    #[serde(default)]
+    secret: String,
+}
+
+#[derive(Deserialize)]
+struct PingRequest {
+    #[serde(default)]
+    url: String,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default = "default_concurrency")]
+    concurrency: usize,
+    items: Vec<PingItem>,
+}
+
+fn default_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_concurrency() -> usize {
+    16
+}
+
+#[derive(Deserialize)]
+struct PingItem {
+    id: String,
+    profile: Value,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("version" | "--version" | "-v") => {
+            println!("veil-core {VERSION} (ryNet core)");
+        }
+        Some("run") => {
+            let Some(cfg_path) = flag_value(&args[1..], "-c") else {
+                eprintln!("usage: veil-core run -c <config.json>");
+                std::process::exit(2);
+            };
+            if let Err(e) = run_command(&cfg_path) {
+                eprintln!("veil-core error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("ping") => {
+            let Some(cfg_path) = flag_value(&args[1..], "-c") else {
+                eprintln!("usage: veil-core ping -c <ping.json>");
+                std::process::exit(2);
+            };
+            if let Err(e) = ping_command(&cfg_path) {
+                eprintln!("veil-core ping error: {e}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!("usage:\n  veil-core version\n  veil-core run -c <config.json>\n  veil-core ping -c <ping.json>");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn build_options(options: &Value, use_tun: bool) -> Result<Options, String> {
+    let text = |k: &str| options.get(k).and_then(Value::as_str).unwrap_or_default();
+    let user_rules = rv_core::procroute::wrap(text("userRules"), text("processes"), text("processesMode"))?;
+    let user_rules = rv_core::portroute::wrap(&user_rules, text("directPorts"))?;
+    let sys_dns: Vec<SocketAddr> = tun::system_dns().into_iter().map(|ip| SocketAddr::new(ip, 53)).collect();
+    Ok(Options {
+        user_rules,
+        routing: RoutingMode::from_name(text("routingMode")).unwrap_or(RoutingMode::Custom),
+        system_dns: std::sync::Arc::new(std::sync::Mutex::new(sys_dns)),
+        fake_dns: !use_tun || options.get("fakeDns").and_then(Value::as_bool).unwrap_or(true),
+        ipv4_only: options.get("ipv4Only").and_then(Value::as_bool).unwrap_or(false),
+        owner: Some(owner::owner()),
+        log_apps: options.get("debugLog").and_then(Value::as_bool).unwrap_or(false),
+        sub_routing: None,
+        on_failing: None,
+        dns: options
+            .get("dns")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+fn build_engine(profile_val: &Value, options: &Value, use_tun: bool) -> Result<Rc<Engine>, String> {
+    let raw = serde_json::to_string(profile_val).map_err(|e| e.to_string())?;
+    let profiles = rv_config::parse_subscription(&raw).map_err(|e| e.to_string())?;
+    let mut profile = profiles.into_iter().next().ok_or_else(|| "profile JSON contained no valid outbound".to_string())?;
+    let opts = build_options(options, use_tun)?;
+    if use_tun {
+        let search = tun::search_domains();
+        let _ = tunnel_dns(&mut profile, &opts, &search);
+    }
+    let geo = rv_core::geo::GeoData::default();
+    let protect = use_tun.then(tun::protect);
+    let engine = Rc::new(Engine::new(&profile, &geo, protect, &opts).map_err(|e| e.to_string())?);
+    for w in &engine.warnings {
+        tracing::warn!("{w}");
+    }
+    if engine.has_balancers() {
+        let e = engine.clone();
+        tokio::task::spawn_local(e.watch_balancers());
+    }
+    Ok(engine)
+}
+
+fn run_command(cfg_path: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;
+    let cfg: RunConfig = serde_json::from_str(&raw).map_err(|e| format!("parse config: {e}"))?;
+
+    let filter = match cfg.log_level.as_str() {
+        "trace" | "debug" => "info,rv=debug",
+        "warn" | "warning" => "warn",
+        "error" => "error",
+        _ => "info",
+    };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()))
+        .init();
+
+    rv_net::set_system_servers(tun::system_dns);
+    rv_stats::reset(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let local = tokio::task::LocalSet::new();
+
+    local.block_on(&rt, async move {
+        let active_val = cfg
+            .profiles
+            .get(&cfg.active)
+            .ok_or_else(|| format!("active profile `{}` not found", cfg.active))?;
+        let initial_engine = build_engine(active_val, &cfg.options, cfg.tun.enabled)?;
+        let handler = Rc::new(EngineHandler::new(initial_engine.clone()));
+
+        let mut tun_stop: Option<oneshot::Sender<()>> = None;
+        let _net_tx = if cfg.tun.enabled {
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let (net_tx, net_rx) = tokio::sync::watch::channel(0u64);
+            let tun_cfg = tun::config(cfg.tun.mtu, false, cfg.tun.ipv4_only, net_rx).await?;
+            let direct: Vec<(IpAddr, u8)> = initial_engine.direct_nets().to_vec();
+            tun::direct(&direct);
+            let h = handler.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) = rv_tun::run(tun_cfg, h, stop_rx, |_| {}).await {
+                    tracing::error!("TUN loop exited: {e}");
+                }
+            });
+            tun_stop = Some(stop_tx);
+            Some(net_tx)
+        } else {
+            None
+        };
+
+        // Start local SOCKS5/HTTP listeners if requested.
+        let mut ports_bound = Vec::new();
+        for port in [cfg.socks_port, cfg.http_port] {
+            if port > 0 && !ports_bound.contains(&port) {
+                let listener = TcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
+                ports_bound.push(port);
+                let h = handler.clone();
+                tokio::task::spawn_local(serve_proxy(h, listener));
+                tracing::info!("listening mixed SOCKS5/HTTP on 127.0.0.1:{port}");
+            }
+        }
+
+        // Start Clash-compatible Control HTTP API on loopback if configured.
+        let active_name = Rc::new(RefCell::new(cfg.active.clone()));
+        let profiles = Rc::new(cfg.profiles);
+        let options = Rc::new(cfg.options);
+        if !cfg.control.listen.is_empty() {
+            let addr: SocketAddr = cfg
+                .control
+                .listen
+                .parse()
+                .map_err(|e| format!("invalid control listen `{}`: {e}", cfg.control.listen))?;
+            if !addr.ip().is_loopback() {
+                return Err(format!("control API must bind loopback, got {addr}"));
+            }
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("bind control {addr}: {e}"))?;
+            let secret = Rc::new(cfg.control.secret);
+            let h = handler.clone();
+            let active = active_name.clone();
+            let profs = profiles.clone();
+            let opts = options.clone();
+            let use_tun = cfg.tun.enabled;
+            tokio::task::spawn_local(serve_control(listener, secret, h, active, profs, opts, use_tun));
+            tracing::info!("control API listening on {addr}");
+        }
+
+        // Wait for SIGTERM or SIGINT for clean teardown.
+        #[cfg(unix)]
+        {
+            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| e.to_string())?;
+            let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|e| e.to_string())?;
+            tokio::select! {
+                _ = sigterm.recv() => tracing::info!("received SIGTERM, shutting down"),
+                _ = sigint.recv() => tracing::info!("received SIGINT, shutting down"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+
+        if let Some(tx) = tun_stop {
+            let _ = tx.send(());
+        }
+        if cfg.tun.enabled {
+            tun::down();
+        }
+        Ok(())
+    })
+}
+
+async fn serve_proxy(handler: Rc<EngineHandler>, listener: TcpListener) {
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, src)) = accepted else { continue };
+                let engine = handler.current();
+                conns.spawn_local(async move {
+                    if let Err(e) = proxy::handle(&engine, stream, src).await {
+                        tracing::debug!("proxy conn: {e}");
+                    }
+                });
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
+    }
+}
+
+async fn serve_control(
+    listener: TcpListener,
+    secret: Rc<String>,
+    handler: Rc<EngineHandler>,
+    active: Rc<RefCell<String>>,
+    profiles: Rc<HashMap<String, Value>>,
+    options: Rc<Value>,
+    use_tun: bool,
+) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else { continue };
+        let secret = secret.clone();
+        let handler = handler.clone();
+        let active = active.clone();
+        let profiles = profiles.clone();
+        let options = options.clone();
+        tokio::task::spawn_local(async move {
+            let _ = handle_control_conn(stream, &secret, &handler, &active, &profiles, &options, use_tun).await;
+        });
+    }
+}
+
+async fn handle_control_conn(
+    mut stream: TcpStream,
+    secret: &str,
+    handler: &EngineHandler,
+    active: &RefCell<String>,
+    profiles: &HashMap<String, Value>,
+    options: &Value,
+    use_tun: bool,
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let head_end = loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 32 * 1024 {
+            return Ok(());
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/");
+
+    let mut content_len: usize = 0;
+    let mut auth_ok = secret.is_empty();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") && !secret.is_empty() {
+                if let Some(tok) = v.strip_prefix("Bearer ") {
+                    auth_ok = tok.trim() == secret;
+                }
+            }
+        }
+    }
+
+    if !auth_ok {
+        return write_json(&mut stream, "401 Unauthorized", &json!({ "message": "Unauthorized" })).await;
+    }
+
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < content_len && body.len() < 64 * 1024 {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+
+    match (method, path) {
+        ("GET", "/version") => {
+            write_json(&mut stream, "200 OK", &json!({ "version": format!("veil-core {VERSION}") })).await
+        }
+        ("GET", "/proxies") => {
+            let now = active.borrow().clone();
+            let mut all: Vec<String> = profiles.keys().cloned().collect();
+            all.sort();
+            let mut map = serde_json::Map::new();
+            for name in &all {
+                map.insert(name.clone(), json!({ "name": name, "type": "Proxy" }));
+            }
+            map.insert(
+                "proxy".into(),
+                json!({ "name": "proxy", "type": "Selector", "now": now, "all": all }),
+            );
+            write_json(&mut stream, "200 OK", &json!({ "proxies": map })).await
+        }
+        ("PUT", p) if p.starts_with("/proxies/") => {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let Some(target) = parsed.get("name").and_then(Value::as_str) else {
+                return write_json(&mut stream, "400 Bad Request", &json!({ "message": "missing name" })).await;
+            };
+            let Some(prof) = profiles.get(target) else {
+                return write_json(&mut stream, "404 Not Found", &json!({ "message": "unknown proxy" })).await;
+            };
+            match build_engine(prof, options, use_tun) {
+                Ok(new_engine) => {
+                    if use_tun {
+                        tun::direct(new_engine.direct_nets());
+                    }
+                    handler.swap(new_engine);
+                    *active.borrow_mut() = target.to_string();
+                    tracing::info!("hot-switched active profile to `{target}`");
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                }
+                Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "message": e })).await,
+            }
+        }
+        ("GET", "/connections") => {
+            let up = rv_stats::get(rv_stats::Slot::Up);
+            let down = rv_stats::get(rv_stats::Slot::Down);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "downloadTotal": down, "uploadTotal": up, "connections": [] }),
+            )
+            .await
+        }
+        ("GET", "/traffic") => {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut prev_up = rv_stats::get(rv_stats::Slot::Up);
+            let mut prev_down = rv_stats::get(rv_stats::Slot::Down);
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let up = rv_stats::get(rv_stats::Slot::Up);
+                let down = rv_stats::get(rv_stats::Slot::Down);
+                let line = format!("{{\"up\":{},\"down\":{}}}\n", up.saturating_sub(prev_up), down.saturating_sub(prev_down));
+                prev_up = up;
+                prev_down = down;
+                if stream.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        _ => write_json(&mut stream, "404 Not Found", &json!({ "message": "not found" })).await,
+    }
+}
+
+async fn write_json(stream: &mut TcpStream, status: &str, value: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(&body).await
+}
+
+fn ping_command(cfg_path: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;
+    let req: PingRequest = serde_json::from_str(&raw).map_err(|e| format!("parse ping request: {e}"))?;
+
+    let mut profiles = Vec::with_capacity(req.items.len());
+    let mut ids = Vec::with_capacity(req.items.len());
+    for item in req.items {
+        let s = serde_json::to_string(&item.profile).map_err(|e| e.to_string())?;
+        if let Ok(parsed) = rv_config::parse_subscription_dial(&s) {
+            if let Some(p) = parsed.into_iter().next() {
+                profiles.push(p);
+                ids.push(item.id);
+                continue;
+            }
+        }
+        println!("{}", json!({ "id": item.id, "ms": Value::Null }));
+    }
+
+    if profiles.is_empty() {
+        return Ok(());
+    }
+
+    let opts = rv_core::ping::Opts {
+        parallel: req.concurrency.max(1),
+        timeout: Duration::from_millis(req.timeout_ms.clamp(500, 30_000)),
+        url: rv_core::ping::ProbeUrl::parse(&req.url).unwrap_or_default(),
+        cancel: None,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        rv_core::ping::ping_stream(profiles, rv_core::ping::Mode::Proxy, None, opts, |idx, res| {
+            let ms = res.as_ref().ok().copied();
+            println!("{}", json!({ "id": ids[idx], "ms": ms }));
+        })
+        .await;
+    });
+    Ok(())
+}

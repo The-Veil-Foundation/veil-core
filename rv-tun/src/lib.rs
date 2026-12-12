@@ -1625,6 +1625,7 @@ mod tests {
         assert_eq!(tokio::time::Instant::now() - start, LISTENER_FAILURE);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn destroyed_listener_is_rebound() {
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);

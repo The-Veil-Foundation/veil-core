@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::core::Cmd;
 use crate::store::Sub;
 
-const VERSION: &str = include_str!("../../../desktop-qt/version.txt");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOCAL_ID: &str = "local";
 const LOCAL_URL: &str = "rynet:local";
 

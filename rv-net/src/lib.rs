@@ -408,7 +408,11 @@ async fn attempt(ip: IpAddr, port: u16, opts: &DialOptions) -> io::Result<TcpStr
     if let Some(mss) = opts.tcp_max_seg
         && let Err(e) = socket.set_tcp_mss(mss)
     {
-        if !matches!(e.raw_os_error(), Some(22) | Some(92)) {
+        #[cfg(unix)]
+        let ignore = matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOPROTOOPT));
+        #[cfg(not(unix))]
+        let ignore = matches!(e.raw_os_error(), Some(22) | Some(92));
+        if !ignore {
             return Err(e);
         }
         tracing::debug!(%e, "ignoring unsupported TCP_MAXSEG");
@@ -453,7 +457,9 @@ async fn attempt(ip: IpAddr, port: u16, opts: &DialOptions) -> io::Result<TcpStr
     let addr = SocketAddr::new(ip, port);
     match socket.connect(&addr.into()) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(115) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
         Err(e) => return Err(e),
     }
     let stream: std::net::TcpStream = socket.into();

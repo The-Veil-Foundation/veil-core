@@ -8,6 +8,7 @@ pub mod links;
 pub use http_header::HttpHeader;
 mod raw;
 mod singbox;
+pub use singbox::proxy as singbox_outbound;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

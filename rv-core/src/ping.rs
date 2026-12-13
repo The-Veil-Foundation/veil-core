@@ -35,6 +35,7 @@ pub struct ProbeUrl {
     pub port: u16,
     pub path: String,
     pub strict: bool,
+    pub get: bool,
     pub body: u32,
     pub within: Duration,
     pub alt: Vec<ProbeUrl>,
@@ -52,6 +53,7 @@ impl Default for ProbeUrl {
             port: 80,
             path: "/generate_204".into(),
             strict: true,
+            get: false,
             body: 0,
             within: Duration::ZERO,
             alt: Vec::new(),
@@ -91,7 +93,17 @@ impl ProbeUrl {
             }
         };
         let path = if path.starts_with('?') { format!("/{path}") } else { path.to_string() };
-        (!host.is_empty()).then(|| ProbeUrl { https, host: host.to_string(), port, path, strict: false, body, within, alt: Vec::new() })
+        (!host.is_empty()).then(|| ProbeUrl {
+            https,
+            host: host.to_string(),
+            port,
+            path,
+            strict: false,
+            get: opt("get") == 1,
+            body,
+            within,
+            alt: Vec::new(),
+        })
     }
     pub(crate) fn authority(&self) -> String {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
@@ -108,7 +120,7 @@ impl ProbeUrl {
         } else {
             return None;
         };
-        Some(ProbeUrl { body: self.body, within: self.within, alt: Vec::new(), ..next })
+        Some(ProbeUrl { get: self.get, body: self.body, within: self.within, alt: Vec::new(), ..next })
     }
 }
 
@@ -222,8 +234,13 @@ async fn probe_request(out: &Proxy, url: &ProbeUrl, observatory: bool) -> Result
         rv_xhttp::browser::set(&mut h, "Connection", "close");
         rv_xhttp::browser::http1_request("GET", &url.path, &url.authority(), &h)
     } else {
-        format!("HEAD {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\nConnection: close\r\n\r\n", url.path, url.authority())
-            .into_bytes()
+        let method = if url.get { "GET" } else { "HEAD" };
+        format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\nConnection: close\r\n\r\n",
+            url.path,
+            url.authority()
+        )
+        .into_bytes()
     };
     if url.https {
         let cfg = std::sync::Arc::new(rv_tls::ClientConfig {
@@ -463,6 +480,9 @@ async fn status_expected<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
     if !ok {
         let status = String::from_utf8_lossy(&buf[..n.min(12)]).into_owned();
         return Err(Error::Io(std::io::Error::other(format!("unexpected http status `{status}`"))));
+    }
+    if !any_status && req.starts_with(b"GET ") {
+        tokio::io::copy(s, &mut tokio::io::sink()).await?;
     }
     Ok(())
 }
@@ -730,6 +750,10 @@ mod tests {
     #[test]
     fn probe_url_parse() {
         assert_eq!(ProbeUrl::parse(""), Some(ProbeUrl::default()));
+        assert!(!ProbeUrl::default().get);
+        let get = ProbeUrl::parse("https://example.org/check#get=1").unwrap();
+        assert_eq!(get.path, "/check");
+        assert!(get.get && get.follow("https://example.org/next").unwrap().get);
         let u = ProbeUrl::parse("https://cp.cloudflare.com/generate_204").unwrap();
         assert_eq!((u.https, u.host.as_str(), u.port, u.path.as_str(), u.strict), (true, "cp.cloudflare.com", 443, "/generate_204", false));
         let u = ProbeUrl::parse("http://1.1.1.1:8080").unwrap();

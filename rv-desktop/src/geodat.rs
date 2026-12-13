@@ -1,26 +1,33 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_os = "android"))]
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
+#[cfg(not(target_os = "android"))]
 use serde_json::Value;
 
+#[cfg(not(target_os = "android"))]
 use crate::store;
 
 const KINDS: [(&str, &str); 2] = [("geosite", "geositeurl"), ("geoip", "geoipurl")];
 const MAX_DAT: u64 = 256 << 20;
 
+#[cfg(not(target_os = "android"))]
 fn tag(url: &str) -> String {
     let d = ring::digest::digest(&ring::digest::SHA256, url.as_bytes());
     format!("d{}", d.as_ref()[..4].iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+#[cfg(not(target_os = "android"))]
 fn is_own(name: &str) -> bool {
     let b = name.as_bytes();
     b.len() > 10 && b[0] == b'd' && b[9] == b'-' && b[1..9].iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
+#[cfg(not(target_os = "android"))]
 fn url<'a>(o: &'a Value, key: &str) -> Option<&'a str> {
     let (_, v) = o.as_object()?.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))?;
     v.as_str().map(str::trim).filter(|u| u.starts_with("https://") || u.starts_with("http://"))
@@ -43,14 +50,17 @@ fn refs(text: &str) -> Vec<(String, bool, String)> {
     out
 }
 
+#[cfg(not(target_os = "android"))]
 fn file(dir: &Path, kind: &str, tag: &str, name: &str) -> std::path::PathBuf {
     dir.join(format!("{kind}-{tag}-{name}.list"))
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn localize(routing: &Value) -> Value {
     localize_in(routing, &store::geo_dir())
 }
 
+#[cfg(not(target_os = "android"))]
 fn localize_in(routing: &Value, dir: &Path) -> Value {
     let tags: HashMap<&str, String> = KINDS.iter().filter_map(|(kind, key)| url(routing, key).map(|u| (*kind, tag(u)))).collect();
     if tags.is_empty() {
@@ -82,6 +92,7 @@ fn localize_in(routing: &Value, dir: &Path) -> Value {
     walk(routing, &tags, dir)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn update(text: &str) {
     let dir = store::geo_dir();
     let all = refs(text);
@@ -107,6 +118,7 @@ pub fn update(text: &str) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn urls(text: &str, key: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let pat = format!("\"{key}\"");
@@ -125,6 +137,7 @@ fn urls(text: &str, key: &str) -> Vec<String> {
     out
 }
 
+#[cfg(not(target_os = "android"))]
 fn fetch(dir: &Path, kind: &str, url: &str, wanted: &HashSet<String>) -> Result<(), String> {
     let tag = tag(url);
     let etag = dir.join(format!("{kind}-{tag}.etag"));
@@ -390,7 +403,7 @@ pub fn load_dat_dir(dir: &Path, user_rules: &str, profile_json: &str) -> rv_core
     geo
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
 

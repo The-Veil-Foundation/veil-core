@@ -65,7 +65,7 @@ impl Log for Journal {
         }
         let mut g = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sink) = g.as_mut() else { return };
-        let line = format!("{} {} {}: {}\n", timestamp(SystemTime::now()), level(r.level()), r.target(), r.args());
+        let line = format!("{} {} {}: {}\n", timestamp(SystemTime::now()), r.level(), r.target(), r.args());
         if sink.w.write_all(line.as_bytes()).is_err() {
             return;
         }
@@ -88,16 +88,6 @@ impl Log for Journal {
         if let Some(s) = self.file.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let _ = s.w.flush();
         }
-    }
-}
-
-fn level(l: Level) -> char {
-    match l {
-        Level::Error => 'E',
-        Level::Warn => 'W',
-        Level::Info => 'I',
-        Level::Debug => 'D',
-        Level::Trace => 'T',
     }
 }
 
@@ -138,7 +128,7 @@ pub fn set_file(dir: Option<&Path>) {
 }
 
 pub fn verbose() -> bool {
-    JOURNAL.get().is_some_and(|j| j.verbose.load(Relaxed))
+    log::max_level() >= LevelFilter::Info && JOURNAL.get().is_some_and(|j| j.verbose.load(Relaxed))
 }
 
 pub fn flush() {
@@ -283,9 +273,9 @@ mod tests {
         set_file(None);
         log::warn!(target: "rv::core", "after");
         let text = std::fs::read_to_string(dir.join("core.log")).unwrap();
-        assert!(text.contains(" D rv::conn: tcp one\n"), "{text}");
+        assert!(text.contains(" DEBUG rv::conn: tcp one\n"), "{text}");
         assert!(!text.contains("noise"));
-        assert!(text.contains(" I quinn: quic info"));
+        assert!(text.contains(" INFO quinn: quic info"));
         assert!(!text.contains("after"));
         let _ = std::fs::remove_dir_all(dir);
     }

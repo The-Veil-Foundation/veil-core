@@ -1,4 +1,19 @@
+#[cfg(target_os = "android")]
+#[path = "../../rv-desktop/src/geodat.rs"]
+mod geodat;
 mod journal;
+mod sharing;
+
+fn load_geo(dir: &str, profile: &str, user_rules: &str) -> rv_core::geo::GeoData {
+    let dir = std::path::Path::new(dir);
+    #[cfg(target_os = "android")]
+    return geodat::load_dat_dir(dir, user_rules, profile);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (profile, user_rules);
+        rv_core::geo::load_dir(dir)
+    }
+}
 #[path = "../../rv-desktop/src/proxy.rs"]
 mod proxy;
 
@@ -21,6 +36,7 @@ use tokio::sync::{oneshot, watch};
 pub const TUN_V4: (Ipv4Addr, Ipv4Addr) = (Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(172, 19, 0, 2));
 
 struct Core {
+    sharing: tokio::sync::mpsc::UnboundedSender<sharing::Request>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     network: watch::Sender<u64>,
@@ -72,15 +88,26 @@ fn prepare(
     let profiles = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
     let p = rv_config::find_profile(&profiles, profile).ok_or_else(|| format!("no profile `{profile}`"))?;
     rv_net::set_hosts(parse_hosts(hosts));
-    let geo = rv_core::geo::load_dir(std::path::Path::new(geo_dir));
     let opts_json: serde_json::Value = serde_json::from_str(options).unwrap_or_default();
     rv_net::bootstrap::configure(opts_json.get("serverDns").and_then(|v| v.as_str()).unwrap_or("auto")).map_err(|e| e.to_string())?;
     let mut profile_owned = p;
     let tune = rv_core::tune::Tune::from_json(&opts_json)?;
     tune.apply(&mut profile_owned)?;
     let text = |k: &str| opts_json.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let geo = load_geo(geo_dir, config, text("userRules"));
     let debug = opts_json.get("debugLog").and_then(|v| v.as_bool()).unwrap_or(false);
-    journal::set_file(debug.then(|| std::path::Path::new(text("logDir"))));
+    let level = match text("logLevel") {
+        "none" => log::LevelFilter::Off,
+        "error" => log::LevelFilter::Error,
+        "warning" | "warn" => log::LevelFilter::Warn,
+        "info" => log::LevelFilter::Info,
+        "debug" => log::LevelFilter::Debug,
+        _ if debug => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Warn,
+    };
+    let log_dir = text("logDir");
+    journal::set_file((level != log::LevelFilter::Off && !log_dir.is_empty()).then(|| std::path::Path::new(log_dir)));
+    log::set_max_level(level);
     if !text("fakeDnsPath").is_empty() {
         rv_core::dns::fake::persist(std::path::Path::new(text("fakeDnsPath")));
     }
@@ -149,6 +176,7 @@ fn start(
 
     let (stop_tx, stop_rx) = oneshot::channel();
     let (net_tx, net_rx) = watch::channel(0u64);
+    let sharing_net = net_rx.clone();
     let mut engine_net = net_rx.clone();
     let cfg = rv_tun::Config {
         fd,
@@ -169,6 +197,7 @@ fn start(
         (env.get_java_vm().map_err(|e| e.to_string())?, env.new_global_ref(service).map_err(|e| e.to_string())?, stopping.clone());
     let (reconf_tx, mut reconf_rx) = tokio::sync::mpsc::unbounded_channel::<Reconf>();
     let (resolve_tx, mut resolve_rx) = tokio::sync::mpsc::unbounded_channel::<Resolve>();
+    let (sharing, requests) = tokio::sync::mpsc::unbounded_channel();
     let thread = std::thread::Builder::new()
         .name("rv-core".into())
         .spawn(move || {
@@ -256,6 +285,7 @@ fn start(
                 });
             }
             local.spawn_local(journal::sampler());
+            local.spawn_local(sharing::dispatch(requests, eh.clone(), sharing_net));
             let proxied = eh.clone();
             let handler: Rc<dyn Handler> = eh;
             let r = if fd < 0 {
@@ -291,6 +321,7 @@ fn start(
         .map_err(|e| e.to_string())?;
     let tid = ready_rx.recv().map_err(|_| "core thread died".to_string())??;
     Ok(Box::new(Core {
+        sharing,
         stop: Some(stop_tx),
         thread: Some(thread),
         network: net_tx,
@@ -584,7 +615,8 @@ fn services(env: &mut JNIEnv, service: &JObject, config: &str, remarks: &str, ti
     let timeout = std::time::Duration::from_millis(if timeout_ms > 0 { timeout_ms as u64 } else { 10000 });
     let res = rt.block_on(rv_core::services::services(&profile, protect, timeout));
     rt.shutdown_background();
-    let map: serde_json::Map<String, serde_json::Value> = res.into_iter().map(|(k, a)| (k.to_string(), serde_json::json!(a.name()))).collect();
+    let map: serde_json::Map<String, serde_json::Value> =
+        res.into_iter().map(|(k, a)| (k.to_string(), serde_json::json!(a.name()))).collect();
     Ok(serde_json::Value::Object(map).to_string())
 }
 
@@ -868,6 +900,8 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_start<'l>(
     match r {
         Ok(core) => Box::into_raw(core) as jlong,
         Err(e) => {
+            rv_stats::on_keepalive(None);
+            journal::set_file(None);
             throw(&mut env, &e);
             0
         }
@@ -1151,6 +1185,59 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_routing<'l>(
         .and_then(|opts| rv_core::describe::routing(&config, &profile, &opts));
     let value = result.unwrap_or_else(|e| serde_json::json!({"error":e}));
     env.new_string(value.to_string()).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_yzewe_rynet_core_Native_total(_env: JNIEnv, _cls: JClass, up: jni::sys::jboolean) -> jlong {
+    rv_stats::get(if up != 0 { Slot::Up } else { Slot::Down }) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_yzewe_rynet_core_Native_outbound<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    json: JString<'l>,
+    tag: JString<'l>,
+) -> jni::sys::jstring {
+    let raw = jstr(&mut env, &json);
+    let tag = jstr(&mut env, &tag);
+    match serde_json::from_str(&raw) {
+        Ok(value) => {
+            env.new_string(rv_config::singbox_outbound(&value, &tag).to_string()).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+        }
+        Err(e) => {
+            throw(&mut env, &e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_yzewe_rynet_core_Native_version<'l>(env: JNIEnv<'l>, _cls: JClass<'l>) -> jni::sys::jstring {
+    env.new_string(env!("CARGO_PKG_VERSION")).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_yzewe_rynet_core_Native_validate<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    config: JString<'l>,
+    dir: JString<'l>,
+) {
+    let raw = jstr(&mut env, &config);
+    let dir = jstr(&mut env, &dir);
+    let result = (|| -> Result<(), String> {
+        let profiles = rv_config::parse_subscription(&raw).map_err(|e| e.to_string())?;
+        let profile = profiles.first().ok_or("empty profile")?;
+        let outbound = profile.main_outbound().ok_or("missing proxy outbound")?;
+        rv_core::Proxy::build(profile, &outbound.tag, None).map_err(|e| e.to_string())?;
+        let geo = load_geo(&dir, &raw, "");
+        Engine::inspect(profile, &geo, &Default::default()).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        throw(&mut env, &e);
+    }
 }
 
 #[cfg(test)]

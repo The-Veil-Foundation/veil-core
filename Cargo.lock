@@ -1678,6 +1678,7 @@ name = "rv-android"
 version = "0.2.0"
 dependencies = [
  "android_logger",
+ "base64",
  "jni",
  "libc",
  "log",

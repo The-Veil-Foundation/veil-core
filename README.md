@@ -38,6 +38,9 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 ## Source port routing
 
 Use `SRC-PORT,40000-40100/42000,DIRECT` in Mihomo rules or `"sourcePort": "40000-40100,42000"` in JSON routing rules.
+The desktop config accepts JSON rules in `options.routingRules`, after text `userRules` and before the built-in LAN bypass.
+For example, `[{"sourcePort":"40000-40100","network":"udp","outboundTag":"direct"}]` leaves TCP unaffected.
+Use `outboundTag` for a named server or `balancerTag` for a group defined in the selected profile.
 Ranges include both endpoints. A rule with both source and destination ports requires both to match.
 
 For TUN traffic the source port comes from the original TCP or UDP packet. For local SOCKS5 and HTTP connections

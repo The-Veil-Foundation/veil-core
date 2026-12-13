@@ -436,14 +436,33 @@ type PendingDns<'a> = Vec<(usize, std::pin::Pin<Box<dyn std::future::Future<Outp
 
 impl Engine {
     pub fn new(profile: &Profile, geo: &GeoData, protect: Option<Protect>, opts: &Options) -> Result<Engine, Error> {
-        Self::build(profile, geo, protect, opts, false)
+        Self::build(profile, geo, protect, opts, &[], false)
+    }
+
+    /// Structured client rules retain all predicates and named targets in one
+    /// ordered list. Like text rules they take precedence over the LAN bypass.
+    pub fn new_with_user_rules(
+        profile: &Profile,
+        geo: &GeoData,
+        protect: Option<Protect>,
+        opts: &Options,
+        rules: &[Value],
+    ) -> Result<Engine, Error> {
+        Self::build(profile, geo, protect, opts, rules, false)
     }
 
     pub fn inspect(profile: &Profile, geo: &GeoData, opts: &Options) -> Result<Value, Error> {
-        Self::build(profile, geo, None, opts, true).map(|mut e| std::mem::take(&mut e.routing_view))
+        Self::build(profile, geo, None, opts, &[], true).map(|mut e| std::mem::take(&mut e.routing_view))
     }
 
-    fn build(profile: &Profile, geo: &GeoData, protect: Option<Protect>, opts: &Options, inspect: bool) -> Result<Engine, Error> {
+    fn build(
+        profile: &Profile,
+        geo: &GeoData,
+        protect: Option<Protect>,
+        opts: &Options,
+        rules: &[Value],
+        inspect: bool,
+    ) -> Result<Engine, Error> {
         let only_v4 = opts.ipv4_only.then(|| {
             let mut p = profile.clone();
             for ob in &mut p.outbounds {
@@ -475,7 +494,18 @@ impl Engine {
             known: profile.outbounds.iter().filter(|o| o.tag.starts_with("rynet-app")).map(|o| o.tag.clone()).collect(),
         };
         let own = opts.user_rules.as_str();
-        let user = rv_rules::mihomo::translate(own, &targets);
+        let mut user = rv_rules::mihomo::translate(own, &targets);
+        for mut rule in rules.iter().cloned() {
+            if let Some(tag) = rule.get_mut("outboundTag") {
+                match tag.as_str() {
+                    Some("proxy") => *tag = Value::String(proxy_tag.clone()),
+                    Some("direct") => *tag = Value::String(direct_tag.clone()),
+                    Some("block") => *tag = Value::String(block_tag.clone()),
+                    _ => {}
+                }
+            }
+            user.rules.push(rule);
+        }
         let user_domain_targets: std::collections::HashSet<String> = user
             .rules
             .iter()
@@ -3597,6 +3627,32 @@ mod tests {
         assert!(e.udp_route(None, "8.8.8.8:3478".parse().unwrap()).is_some());
         let e = engine(RoutingMode::Global);
         assert!(e.udp_route(None, "8.8.8.8:443".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn structured_source_rules_keep_named_targets_and_precede_lan_in_custom_mode() {
+        let mut p = profile();
+        let mut other = p.outbounds[0].clone();
+        other.tag = "srv-other".into();
+        p.outbounds.push(other);
+        p.routing = Some(serde_json::json!({"balancers": [{"tag":"grp", "selector":["srv-other"], "strategy":{"type":"roundRobin"}}]}));
+        let opts = Options { routing: RoutingMode::Custom, ..Default::default() };
+        let rules = [
+            serde_json::json!({"sourcePort":"40001", "network":"udp", "processName":["client"], "outboundTag":"srv-other"}),
+            serde_json::json!({"sourcePort":"40001", "network":"tcp", "balancerTag":"grp"}),
+        ];
+        let e = Engine::new_with_user_rules(&p, &GeoData::default(), None, &opts, &rules).unwrap();
+        let src = Some("10.0.0.2:40001".parse().unwrap());
+        let mut ctx = udp_ctx(src, "192.168.0.1:443".parse().unwrap(), false, Some("client"));
+        assert_eq!(e.route_tagged(&ctx).1.last.as_deref(), Some("srv-other"));
+        ctx.process = Some("another");
+        assert!(matches!(e.route(&ctx), Out::Direct));
+        ctx.network = Network::Tcp;
+        let (_, trace) = e.route_tagged(&ctx);
+        assert_eq!(trace.balancer.as_deref(), Some("grp"));
+        assert_eq!(trace.last.as_deref(), Some("srv-other"));
+        ctx.source_port = Some(40002);
+        assert!(matches!(e.route(&ctx), Out::Direct));
     }
 
     #[tokio::test]

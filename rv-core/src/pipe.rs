@@ -11,7 +11,7 @@ use tokio::time::Instant;
 pub const CONN_IDLE: Duration = Duration::from_secs(300);
 pub const HALF_IDLE: Duration = Duration::from_secs(5);
 
-const BUF: usize = 16 * 1024;
+const BUF: usize = 64 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const IDLE_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 const REARM: Duration = Duration::from_secs(1);

@@ -43,6 +43,7 @@ struct TunState {
     physical_if: Option<String>,
     direct_routes: Vec<String>,
     saved_dns: Vec<(String, Vec<String>)>,
+    original_dns: Vec<IpAddr>,
 }
 
 static STATE: Mutex<TunState> = Mutex::new(TunState {
@@ -51,6 +52,7 @@ static STATE: Mutex<TunState> = Mutex::new(TunState {
     physical_if: None,
     direct_routes: Vec::new(),
     saved_dns: Vec::new(),
+    original_dns: Vec::new(),
 });
 
 static PHYSICAL_IFINDEX: AtomicU32 = AtomicU32::new(0);
@@ -131,7 +133,25 @@ pub fn protect() -> rv_net::Protect {
             )
         };
         if r != 0 {
-            tracing::debug!(e = %io::Error::last_os_error(), idx, "IP_BOUND_IF failed");
+            let err = io::Error::last_os_error();
+            // Fallback to the other address family option if getsockname returned AF_UNSPEC.
+            let (alt_level, alt_opt) = if level == libc::IPPROTO_IP {
+                (libc::IPPROTO_IPV6, IPV6_BOUND_IF)
+            } else {
+                (libc::IPPROTO_IP, IP_BOUND_IF)
+            };
+            let r2 = unsafe {
+                libc::setsockopt(
+                    fd,
+                    alt_level,
+                    alt_opt,
+                    (&idx as *const u32).cast(),
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                )
+            };
+            if r2 != 0 {
+                tracing::warn!(e = %err, idx, "IP_BOUND_IF failed");
+            }
         }
         Ok(())
     })
@@ -244,7 +264,23 @@ fn resolv(mut each: impl FnMut(&str)) {
     }
 }
 
-pub fn system_dns() -> Vec<IpAddr> {
+fn service_for_device(device: &str) -> Option<String> {
+    let out = run_cmd("/usr/sbin/networksetup", &["-listallhardwareports"]).ok()?;
+    let mut current_port: Option<String> = None;
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(port) = line.strip_prefix("Hardware Port:") {
+            current_port = Some(port.trim().to_string());
+        } else if let Some(dev) = line.strip_prefix("Device:") {
+            if dev.trim() == device {
+                return current_port;
+            }
+        }
+    }
+    None
+}
+
+fn resolv_nameservers() -> Vec<IpAddr> {
     let mut out = Vec::new();
     resolv(|l| {
         if let Some(ip) = l.trim().strip_prefix("nameserver").and_then(|a| a.trim().parse::<IpAddr>().ok())
@@ -256,6 +292,18 @@ pub fn system_dns() -> Vec<IpAddr> {
         }
     });
     out
+}
+
+pub fn system_dns() -> Vec<IpAddr> {
+    let live = resolv_nameservers();
+    if !live.is_empty() {
+        return live;
+    }
+    let cached = STATE.lock().unwrap_or_else(|e| e.into_inner()).original_dns.clone();
+    if !cached.is_empty() {
+        return cached;
+    }
+    vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
 }
 
 pub fn search_domains() -> Vec<String> {
@@ -310,10 +358,28 @@ pub async fn config(
         }
     }
 
+    // Snapshot real upstream DNS servers BEFORE overwriting macOS DNS with V4.1 (172.19.0.2),
+    // otherwise /etc/resolv.conf will only contain 172.19.0.2 and rv-net's direct UDP bootstrap
+    // resolver will have no upstream DNS to resolve the proxy server's own hostname.
+    let mut original_dns = resolv_nameservers();
+    if original_dns.is_empty() {
+        if let Ok(gw_ip) = gateway.parse::<IpAddr>() {
+            original_dns.push(gw_ip);
+        }
+        original_dns.push(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        original_dns.push(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+    }
+
     // Point system DNS at the TUN peer so rv-tun handles DNS queries inside the tunnel.
+    // Prefer the service backing the physical default interface so we don't stall for seconds
+    // invoking networksetup on disconnected Thunderbolt/USB interfaces.
     let mut saved_dns = Vec::new();
     let tun_dns = vec![v4_peer];
-    for service in network_services() {
+    let target_services = match service_for_device(&phys_if) {
+        Some(svc) => vec![svc],
+        None => network_services(),
+    };
+    for service in target_services {
         let prev = dns_servers_for(&service);
         saved_dns.push((service.clone(), prev));
         set_dns_servers(&service, &tun_dns);
@@ -325,9 +391,10 @@ pub async fn config(
         st.gateway = Some(gateway);
         st.physical_if = Some(phys_if.clone());
         st.saved_dns = saved_dns;
+        st.original_dns = original_dns.clone();
     }
 
-    tracing::info!(ifname = %ifname, physical = %phys_if, mtu, "macOS utun configured");
+    tracing::info!(ifname = %ifname, physical = %phys_if, mtu, ?original_dns, "macOS utun configured");
 
     Ok(rv_tun::Config {
         fd,
@@ -379,6 +446,7 @@ pub fn down() {
     st.ifname = None;
     st.gateway = None;
     st.physical_if = None;
+    st.original_dns.clear();
     PHYSICAL_IFINDEX.store(0, Ordering::Relaxed);
 }
 

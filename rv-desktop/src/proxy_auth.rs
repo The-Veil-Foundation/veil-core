@@ -6,8 +6,16 @@ pub(super) fn http_authorized<'a>(lines: impl Iterator<Item = &'a str>, password
     let token = base64::engine::general_purpose::STANDARD.encode(format!("veil:{password}"));
     lines.filter_map(|line| line.split_once(':')).any(|(key, value)| {
         key.eq_ignore_ascii_case("Proxy-Authorization")
-            && value.trim().split_once(' ').is_some_and(|(scheme, credential)| scheme.eq_ignore_ascii_case("basic") && credential == token)
+            && value
+                .trim()
+                .split_once(' ')
+                .is_some_and(|(scheme, credential)| scheme.eq_ignore_ascii_case("basic") && same(credential.as_bytes(), token.as_bytes()))
     })
+}
+
+/// Compares secrets in time that depends only on their lengths.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y))) == 0
 }
 
 pub(super) async fn socks_auth(s: &mut (impl AsyncRead + AsyncWrite + Unpin), password: Option<&str>) -> io::Result<()> {
@@ -27,7 +35,7 @@ pub(super) async fn socks_auth(s: &mut (impl AsyncRead + AsyncWrite + Unpin), pa
         s.read_exact(&mut user).await?;
         let mut pass = vec![0; s.read_u8().await? as usize];
         s.read_exact(&mut pass).await?;
-        let valid = version == 1 && user.as_slice() == b"veil" && pass == password.as_bytes();
+        let valid = (version == 1) & same(&user, b"veil") & same(&pass, password.as_bytes());
         s.write_all(&[1, u8::from(!valid)]).await?;
         if !valid {
             return Err(io::Error::other("invalid proxy credentials"));
@@ -39,6 +47,14 @@ pub(super) async fn socks_auth(s: &mut (impl AsyncRead + AsyncWrite + Unpin), pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn secrets_compare_by_content_and_length() {
+        assert!(same(b"secret", b"secret"));
+        assert!(!same(b"secret", b"secreT"));
+        assert!(!same(b"secret", b"secret1"));
+        assert!(same(b"", b""));
+    }
+
     #[test]
     fn hotspot_http_requires_session_credentials() {
         let header = "Proxy-Authorization: Basic dmVpbDphYmM=";

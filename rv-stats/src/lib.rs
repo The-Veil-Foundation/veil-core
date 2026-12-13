@@ -142,7 +142,7 @@ impl KeepAlive {
 impl Drop for KeepAlive {
     fn drop(&mut self) {
         let s = slot(Slot::KeepAlive);
-        let _ = s.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+        let _ = s.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
         if KEEPALIVE_LIVE.fetch_sub(1, Relaxed) == 1 {
             keepalive_changed(false);
         }

@@ -1,0 +1,53 @@
+name: Build Android libraries
+description: Builds librynet.so for every Android ABI and checks it for the app.
+
+inputs:
+  ndk-version:
+    description: Android NDK version to install from the SDK manager
+    default: 30.0.16248370
+  abis:
+    description: Comma-separated Android ABIs
+    default: arm64-v8a,armeabi-v7a,x86_64
+  out:
+    description: Output jniLibs folder
+    default: target/jniLibs
+
+runs:
+  using: composite
+  steps:
+    - name: Install Android NDK ${{ inputs.ndk-version }}
+      shell: bash
+      run: |
+        ndk="$ANDROID_HOME/ndk/${{ inputs.ndk-version }}"
+        { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${{ inputs.ndk-version }}" > /dev/null
+        test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" || { echo "::error::NDK ${{ inputs.ndk-version }} was not installed"; exit 1; }
+        echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+
+    - name: Install Rust Android targets
+      shell: bash
+      run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: android
+
+    - name: Build
+      shell: bash
+      run: ./build-android.sh "${{ inputs.out }}" "${{ inputs.abis }}"
+
+    - name: Check ELF alignment and JNI exports
+      shell: bash
+      run: |
+        readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+        IFS=, read -ra abis <<< "${{ inputs.abis }}"
+        for abi in "${abis[@]}"; do
+          so="${{ inputs.out }}/$abi/librynet.so"
+          "$readelf" -lW "$so" | awk '$1 == "LOAD" && $NF != "0x4000" { bad = 1 } END { exit bad }' \
+            || { echo "::error::$so is not 16 KiB aligned"; exit 1; }
+          exports=$("$readelf" --dyn-syms -W "$so" | awk '$7 != "UND" && $5 == "GLOBAL" { print $8 }')
+          for fn in start stop sharing validate outbound version total; do
+            grep -Fxq "Java_dev_yzewe_rynet_core_Native_${fn}" <<< "$exports" \
+              || { echo "::error::$so does not export Native.$fn"; exit 1; }
+          done
+          ls -l "$so"
+        done

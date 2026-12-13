@@ -4,6 +4,21 @@ mod geodat;
 mod journal;
 mod sharing;
 
+/// `core.log` is written only with `debugLog`; otherwise logcat gets warnings and errors.
+fn log_settings<'a>(debug: bool, level: &str, dir: &'a str) -> (log::LevelFilter, Option<&'a str>) {
+    let level = match level {
+        "none" => log::LevelFilter::Off,
+        "error" => log::LevelFilter::Error,
+        "warning" | "warn" => log::LevelFilter::Warn,
+        "info" => log::LevelFilter::Info,
+        "debug" => log::LevelFilter::Debug,
+        _ if debug => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Warn,
+    };
+    let file = debug && level != log::LevelFilter::Off && !dir.is_empty();
+    (if file { level } else { level.min(log::LevelFilter::Warn) }, file.then_some(dir))
+}
+
 fn load_geo(dir: &str, profile: &str, user_rules: &str) -> rv_core::geo::GeoData {
     let dir = std::path::Path::new(dir);
     #[cfg(target_os = "android")]
@@ -96,17 +111,8 @@ fn prepare(
     let text = |k: &str| opts_json.get(k).and_then(|v| v.as_str()).unwrap_or_default();
     let geo = load_geo(geo_dir, config, text("userRules"));
     let debug = opts_json.get("debugLog").and_then(|v| v.as_bool()).unwrap_or(false);
-    let level = match text("logLevel") {
-        "none" => log::LevelFilter::Off,
-        "error" => log::LevelFilter::Error,
-        "warning" | "warn" => log::LevelFilter::Warn,
-        "info" => log::LevelFilter::Info,
-        "debug" => log::LevelFilter::Debug,
-        _ if debug => log::LevelFilter::Debug,
-        _ => log::LevelFilter::Warn,
-    };
-    let log_dir = text("logDir");
-    journal::set_file((level != log::LevelFilter::Off && !log_dir.is_empty()).then(|| std::path::Path::new(log_dir)));
+    let (level, log_dir) = log_settings(debug, text("logLevel"), text("logDir"));
+    journal::set_file(log_dir.map(std::path::Path::new));
     log::set_max_level(level);
     if !text("fakeDnsPath").is_empty() {
         rv_core::dns::fake::persist(std::path::Path::new(text("fakeDnsPath")));
@@ -1243,6 +1249,18 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_validate<'l>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_log_requires_debug_log() {
+        use log::LevelFilter::*;
+        assert_eq!(log_settings(false, "", "/logs"), (Warn, None));
+        assert_eq!(log_settings(false, "debug", "/logs"), (Warn, None));
+        assert_eq!(log_settings(false, "error", "/logs"), (Error, None));
+        assert_eq!(log_settings(true, "", "/logs"), (Debug, Some("/logs")));
+        assert_eq!(log_settings(true, "warning", "/logs"), (Warn, Some("/logs")));
+        assert_eq!(log_settings(true, "none", "/logs"), (Off, None));
+        assert_eq!(log_settings(true, "debug", ""), (Warn, None));
+    }
 
     #[tokio::test]
     async fn ping_cancel_hits_only_pings_started_before_it() {

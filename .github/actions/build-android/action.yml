@@ -44,8 +44,9 @@ runs:
           so="${{ inputs.out }}/$abi/librynet.so"
           "$readelf" -lW "$so" | awk '$1 == "LOAD" && $NF != "0x4000" { bad = 1 } END { exit bad }' \
             || { echo "::error::$so is not 16 KiB aligned"; exit 1; }
+          exports=$("$readelf" --dyn-syms -W "$so" | awk '$7 != "UND" && $5 == "GLOBAL" { print $8 }')
           for fn in start stop sharing validate outbound version total; do
-            "$readelf" --dyn-syms -W "$so" | grep -q "Java_dev_yzewe_rynet_core_Native_${fn}\$" \
+            grep -Fxq "Java_dev_yzewe_rynet_core_Native_${fn}" <<< "$exports" \
               || { echo "::error::$so does not export Native.$fn"; exit 1; }
           done
           ls -l "$so"

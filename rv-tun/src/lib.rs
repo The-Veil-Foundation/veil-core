@@ -31,7 +31,11 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(all(unix, any(not(target_os = "android"), test)))]
+use std::os::fd::FromRawFd;
+#[cfg(all(unix, not(target_os = "android")))]
+use std::os::fd::IntoRawFd;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -716,7 +720,14 @@ async fn run_inner(
     };
     let mut lport4 = l4.as_ref().map(|l| l.local_addr().map(|a| a.port())).transpose()?.unwrap_or(0);
     let mut lport6 = l6.as_ref().map(|l| l.local_addr().map(|a| a.port())).transpose()?.unwrap_or(0);
-    #[cfg(unix)]
+    // Android retains the descriptor until stop returns, including on startup failure.
+    #[cfg(target_os = "android")]
+    let tun = {
+        use std::os::fd::BorrowedFd;
+        let owned = unsafe { BorrowedFd::borrow_raw(cfg.fd) }.try_clone_to_owned()?;
+        Rc::new(Tun { fd: AsyncFd::new(owned)?, packets: Rc::new(Packets::default()) })
+    };
+    #[cfg(all(unix, not(target_os = "android")))]
     let tun = Rc::new(match AsyncFd::try_new(unsafe { OwnedFd::from_raw_fd(cfg.fd) }) {
         Ok(fd) => Tun { fd, packets: Rc::new(Packets::default()) },
         Err(e) => {

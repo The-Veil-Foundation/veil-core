@@ -63,7 +63,8 @@ the goal is to select an application. Internal lookups with no client port skip 
 | `rv-host` | Hot-swappable `EngineHandler` bridge between `rv-tun` and `rv-core` |
 | `rv-desktop` | `veil-core` runner binary, macOS/Linux/Windows TUN setup, per-process owner lookup, `.dat` geo loader |
 | `rv-cli` | Standalone CLI test harness (`describe`, `ping`, `socks`, `udp`) |
-| `rv-android` / `rv-ios` | Mobile platform bindings |
+| `rv-android` | Android JNI bindings, VPN and hotspot TUN, authenticated HTTP/SOCKS5 sharing |
+| `rv-ios` | iOS bindings |
 
 ## Build & Run
 
@@ -77,6 +78,31 @@ cargo build --release -p rv-desktop --bin veil-core
 ```
 
 Prebuilt macOS (`darwin-arm64` and `darwin-x86_64`) binaries with `SHA256SUMS` are published on [GitHub Releases](https://github.com/The-Veil-Foundation/veil-core/releases).
+
+### Android
+
+On Linux x86-64, install the Android NDK and the Rust Android targets.
+The default build targets API 24 and uses 16 KiB ELF segment alignment.
+
+```bash
+export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/29.0.14206865"
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+./build-android.sh target/jniLibs arm64-v8a,armeabi-v7a,x86_64
+cargo test --locked -p rv-android --features plugins --lib
+```
+
+Package `target/jniLibs/<abi>/librynet.so` in the Android app. Load it with
+`System.loadLibrary("rynet")` and preserve the JNI class `dev.yzewe.rynet.core.Native`
+and service callbacks when shrinking the app. Android keeps its original
+`VpnService` descriptor open until `stop` returns. The Rust worker owns a duplicate.
+Serialize calls using the same handle and discard the handle after stopping.
+
+The bindings support profile validation, outbound conversion, traffic totals,
+`geoip.dat` and `geosite.dat` lookups, and network changes. Proxy probes default
+to HEAD and accept `#get=1` for GET. Sharing runs on the active engine.
+Pass a private IPv4 address, port and session password with descriptor `-1` for
+HTTP/SOCKS5 (user `veil`), a second TUN descriptor for packet forwarding, or
+`-2` to stop sharing.
 
 ## Benchmark (macOS arm64, loopback SOCKS5 → direct)
 

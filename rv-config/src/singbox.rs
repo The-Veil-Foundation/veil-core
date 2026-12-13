@@ -82,7 +82,7 @@ fn port(o: &Value) -> u64 {
     o.get("server_port").and_then(Value::as_u64).unwrap_or(443)
 }
 
-fn proxy(o: &Value, tag: &str) -> Value {
+pub fn proxy(o: &Value, tag: &str) -> Value {
     let server = s(o, "server");
     match kind(o) {
         "vless" => {

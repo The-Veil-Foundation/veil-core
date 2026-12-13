@@ -8,6 +8,7 @@ license.workspace = true
 plugins = ["rv-core/plugins"]
 
 [dependencies]
+base64 = "0.23.1"
 android_logger = { version = "0.15.1", default-features = false }
 jni = "0.21"
 libc = "0.2.189"

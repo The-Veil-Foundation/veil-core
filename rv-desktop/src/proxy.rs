@@ -1,3 +1,6 @@
+#[path = "proxy_auth.rs"]
+mod proxy_auth;
+
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -26,14 +29,18 @@ fn dest(host: &str, port: u16) -> io::Result<SocketAddr> {
     }
 }
 
-pub async fn handle(engine: &Engine, mut s: TcpStream, src: SocketAddr) -> io::Result<()> {
+pub async fn handle(engine: &Engine, s: TcpStream, src: SocketAddr) -> io::Result<()> {
+    handle_authenticated(engine, s, src, None).await
+}
+
+pub async fn handle_authenticated(engine: &Engine, mut s: TcpStream, src: SocketAddr, password: Option<&str>) -> io::Result<()> {
     s.set_nodelay(true)?;
     let mut first = [0u8; 1];
     if s.peek(&mut first).await? == 0 {
         return Ok(());
     }
     if first[0] == 5 {
-        let dst = socks5(&mut s).await?;
+        let dst = socks5(&mut s, password).await?;
         return relay(engine, s, src, dst).await;
     }
     let mut head = Vec::with_capacity(1024);
@@ -54,6 +61,12 @@ pub async fn handle(engine: &Engine, mut s: TcpStream, src: SocketAddr) -> io::R
     let text = String::from_utf8_lossy(&head[..end]).into_owned();
     let mut lines = text.split("\r\n");
     let request = lines.next().unwrap_or("");
+    if let Some(password) = password {
+        if !proxy_auth::http_authorized(lines.clone(), password) {
+            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Veil\"\r\nConnection: close\r\n\r\n").await?;
+            return Ok(());
+        }
+    }
     let mut parts = request.split_whitespace();
     let (method, target, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("HTTP/1.1"));
     if method.eq_ignore_ascii_case("CONNECT") {
@@ -96,12 +109,8 @@ fn split_host_port(s: &str, default: u16) -> (String, u16) {
     }
 }
 
-async fn socks5(s: &mut TcpStream) -> io::Result<SocketAddr> {
-    let mut hdr = [0u8; 2];
-    s.read_exact(&mut hdr).await?;
-    let mut methods = vec![0u8; hdr[1] as usize];
-    s.read_exact(&mut methods).await?;
-    s.write_all(&[5, 0]).await?;
+async fn socks5(s: &mut (impl AsyncRead + AsyncWrite + Unpin), password: Option<&str>) -> io::Result<SocketAddr> {
+    proxy_auth::socks_auth(s, password).await?;
     let mut req = [0u8; 4];
     s.read_exact(&mut req).await?;
     if req[1] != 1 {

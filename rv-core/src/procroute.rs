@@ -65,6 +65,7 @@ mod tests {
             domain: Some("example.com"),
             ip: None,
             port: 443,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,

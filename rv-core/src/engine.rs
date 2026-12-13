@@ -58,6 +58,7 @@ impl DnsFilter {
                     domain: None,
                     ip: Some(*ip),
                     port: 0,
+                    source_port: None,
                     network: Network::Udp,
                     protocol: None,
                     inbound_tag: None,
@@ -1479,6 +1480,7 @@ impl Engine {
             domain: domain.as_deref(),
             ip: (!fake).then(|| dst.ip()),
             port: dst.port(),
+            source_port: src.map(|addr| addr.port()),
             network: Network::Tcp,
             protocol: sniffed.protocol,
             inbound_tag: None,
@@ -1753,7 +1755,7 @@ impl Engine {
         if process.as_deref() == Some(OUTSIDE_APP) {
             return None;
         }
-        let mut ctx = udp_ctx(dst, fake, process.as_deref());
+        let mut ctx = udp_ctx(src, dst, fake, process.as_deref());
         ctx.domain = name.as_deref();
         let class = match self.route(&ctx) {
             Out::Proxy(p) if dst.port() == 443 && self.no_udp443.contains(&Rc::as_ptr(&p)) => return None,
@@ -1768,7 +1770,7 @@ impl Engine {
     }
 
     fn udp_session_out(&self, src: Option<SocketAddr>, dst: SocketAddr, process: Option<&str>) -> (Out, Trace) {
-        let (out, mut trace) = self.route_tagged(&udp_ctx(dst, false, process));
+        let (out, mut trace) = self.route_tagged(&udp_ctx(src, dst, false, process));
         let Some(class) = self.udp_routes.borrow().get(&(src, dst)).and_then(|(r, _)| *r) else { return (out, trace) };
         if udp_class(&out) == Some(class) {
             return (out, trace);
@@ -1849,7 +1851,7 @@ impl Engine {
         let fake = first.0;
         let name =
             crate::dns::fake::name_for(fake.ip()).ok_or_else(|| Error::Io(io::Error::other(format!("fakedns: unknown address {fake}"))))?;
-        let mut ctx = udp_ctx(fake, true, process);
+        let mut ctx = udp_ctx(source, fake, true, process);
         ctx.domain = Some(&name);
         let (out, trace) = Box::pin(self.route_async(&ctx)).await;
         let via = trace.path;
@@ -1947,8 +1949,7 @@ impl Engine {
         if name != "ts.net" && !name.ends_with(".ts.net") {
             return None;
         }
-        let ctx =
-            RouteCtx { domain: Some(&name), ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None };
+        let ctx = dns_ctx(&name);
         let Decision::Outbound(tag) = self.user_router.route(&ctx) else { return None };
         self.dns.iter().position(|s| s.outbound.as_deref() == Some(tag.as_str()))
     }
@@ -2012,14 +2013,12 @@ impl Engine {
         if !self.fake_all {
             return false;
         }
-        let ctx =
-            RouteCtx { domain: Some(name), ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None };
+        let ctx = dns_ctx(name);
         matches!(self.route(&ctx), Out::Proxy(_))
     }
 
     fn goes_direct(&self, name: &str) -> bool {
-        let ctx =
-            RouteCtx { domain: Some(name), ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None };
+        let ctx = dns_ctx(name);
         matches!(self.route(&ctx), Out::Direct)
     }
 
@@ -2294,6 +2293,7 @@ impl Engine {
             domain: ip.is_none().then_some(host.as_str()),
             ip,
             port,
+            source_port: None,
             network: if matches!(s.up, Upstream::Udp(_)) { Network::Udp } else { Network::Tcp },
             protocol: None,
             inbound_tag: None,
@@ -2531,11 +2531,26 @@ fn offline(e: &Error) -> bool {
     matches!(e, Error::Io(io) if io_offline(io))
 }
 
-fn udp_ctx(dst: SocketAddr, fake: bool, process: Option<&str>) -> RouteCtx<'_> {
+// DNS policy lookups have no originating transport flow.
+fn dns_ctx(name: &str) -> RouteCtx<'_> {
+    RouteCtx {
+        domain: Some(name),
+        ip: None,
+        port: 443,
+        source_port: None,
+        network: Network::Tcp,
+        protocol: None,
+        inbound_tag: None,
+        process: None,
+    }
+}
+
+fn udp_ctx(src: Option<SocketAddr>, dst: SocketAddr, fake: bool, process: Option<&str>) -> RouteCtx<'_> {
     RouteCtx {
         domain: None,
         ip: (!fake).then(|| dst.ip()),
         port: dst.port(),
+        source_port: src.map(|addr| addr.port()),
         network: Network::Udp,
         protocol: None,
         inbound_tag: None,
@@ -2971,6 +2986,7 @@ mod tests {
             domain: None,
             ip: Some(dst.ip()),
             port: dst.port(),
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -3137,7 +3153,7 @@ mod tests {
     fn served_counted_for_main_proxy_only() {
         use rv_stats::{Slot, get};
         let e = engine(RoutingMode::Global);
-        let (out, trace) = e.route_tagged(&udp_ctx("1.1.1.1:443".parse().unwrap(), false, None));
+        let (out, trace) = e.route_tagged(&udp_ctx(None, "1.1.1.1:443".parse().unwrap(), false, None));
         assert!(main_proxy(&out, trace.last.as_deref()));
         assert!(!main_proxy(&out, Some("rynet-app-1")));
         assert!(!main_proxy(&Out::Direct, None));
@@ -3280,13 +3296,33 @@ mod tests {
         };
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
         let route = |domain| {
-            e.route_tagged(&RouteCtx { domain: Some(domain), ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None }).0
+            e.route_tagged(&RouteCtx {
+                domain: Some(domain),
+                ip: None,
+                port: 443,
+                source_port: None,
+                network: Network::Tcp,
+                protocol: None,
+                inbound_tag: None,
+                process: None,
+            })
+            .0
         };
         assert!(matches!(route("ipwho.is"), Out::Proxy(_)));
         let direct = Options { routing: RoutingMode::Direct, proxy_hosts: vec!["ipwho.is".into()], ..Options::default() };
         let d = Engine::new(&profile(), &GeoData::default(), None, &direct).unwrap();
         assert!(matches!(
-            d.route_tagged(&RouteCtx { domain: Some("ipwho.is"), ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None }).0,
+            d.route_tagged(&RouteCtx {
+                domain: Some("ipwho.is"),
+                ip: None,
+                port: 443,
+                source_port: None,
+                network: Network::Tcp,
+                protocol: None,
+                inbound_tag: None,
+                process: None
+            })
+            .0,
             Out::Direct
         ));
     }
@@ -3300,6 +3336,7 @@ mod tests {
                 domain: Some(domain),
                 ip: None,
                 port: 443,
+                source_port: None,
                 network: Network::Tcp,
                 protocol: None,
                 inbound_tag: None,
@@ -3321,6 +3358,7 @@ mod tests {
             domain: Some("ya.ru"),
             ip: None,
             port: 443,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -3418,8 +3456,16 @@ mod tests {
             proxy_hosts: Vec::new(),
         };
         let e = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
-        let ctx =
-            |d| RouteCtx { domain: Some(d), ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None };
+        let ctx = |d| RouteCtx {
+            domain: Some(d),
+            ip: None,
+            port: 443,
+            source_port: None,
+            network: Network::Tcp,
+            protocol: None,
+            inbound_tag: None,
+            process: None,
+        };
         assert!(matches!(e.route(&ctx("www.blocked.example")), Out::Proxy(_)));
         assert!(matches!(e.route(&ctx("ads.example")), Out::Block));
         assert!(matches!(e.route(&ctx("other.example")), Out::Direct));
@@ -3455,6 +3501,7 @@ mod tests {
             domain: Some("example.com"),
             ip: None,
             port,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -3506,6 +3553,7 @@ mod tests {
             domain: Some("example.com"),
             ip: None,
             port,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -3549,6 +3597,43 @@ mod tests {
         assert!(e.udp_route(None, "8.8.8.8:3478".parse().unwrap()).is_some());
         let e = engine(RoutingMode::Global);
         assert!(e.udp_route(None, "8.8.8.8:443".parse().unwrap()).is_some());
+    }
+
+    #[tokio::test]
+    async fn udp_source_port_drives_admission_and_delivery_including_fake_dns() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let real = echo.local_addr().unwrap();
+        let fake = SocketAddr::new(crate::dns::fake::ip_for("port-check.test").into(), real.port());
+        let mut p = profile();
+        p.dns = Some(serde_json::json!({"hosts": {"port-check.test": ["127.0.0.1"]}}));
+        let opts = Options { user_rules: "SRC-PORT,40001-40002,DIRECT\nMATCH,REJECT".into(), ..Default::default() };
+        let e = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
+        let allowed = Some("10.0.0.2:40001".parse().unwrap());
+        let blocked = Some("10.0.0.2:40003".parse().unwrap());
+        for dst in [real, fake] {
+            assert!(e.udp_route(allowed, dst).is_some());
+            assert!(e.udp_route(blocked, dst).is_none());
+            assert!(e.udp_route(None, dst).is_none());
+            assert!(e.udp_route(allowed, dst).is_some());
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.send((dst, b"hello".to_vec())).await.unwrap();
+            let receive = async {
+                let mut buf = [0; 16];
+                let n = echo.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"hello");
+                drop(tx);
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (result, ()) = tokio::join!(e.udp_from(allowed, &mut rx, &|_, _| {}), receive);
+                result.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+        // Check a fresh session without a cached route to supply the answer.
+        let other = "192.0.2.1:1234".parse().unwrap();
+        assert!(matches!(e.udp_session_out(allowed, other, None).0, Out::Direct));
+        assert!(matches!(e.udp_session_out(blocked, other, None).0, Out::Block));
     }
 
     #[test]
@@ -4117,6 +4202,7 @@ mod tests {
             domain: Some("a.test"),
             ip: None,
             port: 443,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -4158,6 +4244,7 @@ mod tests {
             domain: Some("example.com"),
             ip: None,
             port: 443,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -4197,6 +4284,7 @@ mod tests {
                     domain: Some("example.com"),
                     ip: None,
                     port,
+                    source_port: None,
                     network: Network::Tcp,
                     protocol: None,
                     inbound_tag: None,
@@ -4269,7 +4357,16 @@ mod tests {
             Some(serde_json::json!({"balancers": [{"tag": "b", "selector": ["direct", "block"], "strategy": {"type": "roundRobin"}}],
             "rules": [{"network": "tcp", "balancerTag": "b"}]}));
         let e = Engine::new(&p, &GeoData::default(), None, &Options::default()).unwrap();
-        let ctx = RouteCtx { domain: None, ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None };
+        let ctx = RouteCtx {
+            domain: None,
+            ip: None,
+            port: 443,
+            source_port: None,
+            network: Network::Tcp,
+            protocol: None,
+            inbound_tag: None,
+            process: None,
+        };
         assert!(!e.has_balancers());
         assert!(matches!(e.route(&ctx), Out::Direct));
         assert!(matches!(e.route(&ctx), Out::Block));
@@ -4421,6 +4518,7 @@ mod tests {
             domain: None,
             ip: Some(ip.parse().unwrap()),
             port: 445,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -4464,6 +4562,7 @@ mod tests {
             domain: Some("firestore.googleapis.com"),
             ip: (!crate::dns::fake::is_fake(ip)).then_some(ip),
             port: 443,
+            source_port: None,
             network: Network::Tcp,
             protocol: None,
             inbound_tag: None,
@@ -4900,6 +4999,7 @@ mod tests {
                     domain: None,
                     ip: Some(ip),
                     port: 443,
+                    source_port: None,
                     network: Network::Tcp,
                     protocol: None,
                     inbound_tag: None,

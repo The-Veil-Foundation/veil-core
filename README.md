@@ -35,6 +35,15 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 | SOCKS5 / SOCKS4 / SOCKS4a | yes | UDP ASSOCIATE (SOCKS5) |
 | HTTP / HTTPS proxy | CONNECT (HTTP/1.1) | — |
 
+## Source port routing
+
+Use `SRC-PORT,40000-40100/42000,DIRECT` in Mihomo rules or `"sourcePort": "40000-40100,42000"` in JSON routing rules.
+Ranges include both endpoints. A rule with both source and destination ports requires both to match.
+
+For TUN traffic the source port comes from the original TCP or UDP packet. For local SOCKS5 and HTTP connections
+it is the client's port on the connection to Veil Core. This port is often ephemeral, so use process rules when
+the goal is to select an application. Internal lookups with no client port skip source-port rules.
+
 ## Workspace Crates
 
 | Crate | Purpose |
@@ -44,7 +53,7 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 | `rv-net` | Happy-eyeballs dialer, `protect()` interface binding, TLS ClientHello fragmentation, direct UDP bootstrap DNS |
 | `rv-vless` | VLESS, XTLS Vision, XUDP |
 | `rv-xhttp` | XHTTP (`stream-one` / `stream-up` / `packet-up`, xmux) |
-| `rv-rules` | Xray routing rules & Mihomo rule engine (`DOMAIN*`, `IP-CIDR*`, `GEO*`, `PROCESS-NAME`, `DST-PORT`) |
+| `rv-rules` | Xray routing rules & Mihomo rule engine (`DOMAIN*`, `IP-CIDR*`, `GEO*`, `PROCESS-NAME`, `DST-PORT`, `SRC-PORT`) |
 | `rv-tun` | Custom userspace TCP/UDP/DNS TUN stack with zero idle timers (`Stack::User`) + fallback `Stack::System` |
 | `rv-core` | All outbounds, transports, routing engine, balancers, parallel ping |
 | `rv-stats` | Lock-free / mmap traffic, connection, and DNS counters |

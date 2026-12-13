@@ -32,7 +32,16 @@ fn route_some(router: &Router) {
         (None, Some("10.1.2.3".parse().unwrap()), 53, Network::Udp),
         (Some("a.b.test"), Some("2001:db8::1".parse().unwrap()), 80, Network::Tcp),
     ] {
-        let ctx = RouteCtx { domain, ip, port, network, protocol: Some("tls"), inbound_tag: None, process: Some("com.app") };
+        let ctx = RouteCtx {
+            domain,
+            ip,
+            port,
+            source_port: Some(12),
+            network,
+            protocol: Some("tls"),
+            inbound_tag: None,
+            process: Some("com.app"),
+        };
         let _ = router.route(&ctx);
         let _ = router.needs_ip_lookup(&ctx);
         let _ = router.route_resolved(&ctx, &["1.1.1.1".parse().unwrap(), "::1".parse().unwrap()]);

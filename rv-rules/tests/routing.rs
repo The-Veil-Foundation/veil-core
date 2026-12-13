@@ -8,7 +8,16 @@ fn router(file: &str, geo: &GeoData) -> Router {
     Router::new(&value, geo).unwrap()
 }
 fn ctx<'a>(domain: Option<&'a str>, ip: &str, port: u16, protocol: Option<&'a str>, inbound: Option<&'a str>) -> RouteCtx<'a> {
-    RouteCtx { domain, ip: Some(IpAddr::from_str(ip).unwrap()), port, network: Network::Tcp, protocol, inbound_tag: inbound, process: None }
+    RouteCtx {
+        domain,
+        ip: Some(IpAddr::from_str(ip).unwrap()),
+        port,
+        source_port: None,
+        network: Network::Tcp,
+        protocol,
+        inbound_tag: inbound,
+        process: None,
+    }
 }
 
 #[test]
@@ -170,4 +179,60 @@ fn unevaluable_conditions_do_not_widen_rules() {
     );
     assert_eq!(r.route(&ctx(None, "93.184.216.34", 443, None, None)), Decision::Default);
     assert_eq!(r.route(&ctx(None, "93.184.216.34", 444, None, None)), Decision::Outbound("os".into()));
+}
+
+#[test]
+fn source_port_matches_only_known_client_ports_and_combines_with_destination() {
+    let rules = json!({"rules": [
+        {"sourcePort": [123, "1200-1300", "1250-1400", 65535], "port": "443", "network": "tcp", "outboundTag": "special"},
+        {"sourcePort": "123,1200-1400", "balancerTag": "pool"},
+        {"port": "443", "outboundTag": "web"}
+    ]});
+    let router = Router::new(&rules, &GeoData::default()).unwrap();
+    assert!(router.warnings().is_empty());
+    let mut c = ctx(None, "192.0.2.1", 443, None, None);
+    for port in [123, 1200, 1300, 1400, 65535] {
+        c.source_port = Some(port);
+        assert_eq!(router.route(&c), Decision::Outbound("special".into()));
+    }
+    for source in [None, Some(443), Some(1199), Some(1401)] {
+        c.source_port = source;
+        assert_eq!(router.route(&c), Decision::Outbound("web".into()));
+    }
+    c.source_port = Some(123);
+    c.port = 80;
+    assert_eq!(router.route(&c), Decision::Balancer("pool".into()));
+    c.port = 443;
+    c.network = Network::Udp;
+    assert_eq!(router.route(&c), Decision::Balancer("pool".into()));
+}
+
+#[test]
+fn source_port_is_retained_across_dns_resolution() {
+    let rules = json!({"domainStrategy": "IPOnDemand", "rules": [
+        {"sourcePort": "1000-1100", "ip": ["192.0.2.0/24"], "outboundTag": "proxy"},
+        {"network": "tcp", "outboundTag": "direct"}
+    ]});
+    let router = Router::new(&rules, &GeoData::default()).unwrap();
+    let mut c = ctx(Some("example.org"), "192.0.2.1", 443, None, None);
+    let ips = [c.ip.take().unwrap()];
+    for source in [None, Some(999)] {
+        c.source_port = source;
+        assert!(!router.needs_ip_lookup(&c));
+        assert_eq!(router.route_resolved(&c, &ips), Decision::Outbound("direct".into()));
+    }
+    c.source_port = Some(1100);
+    assert!(router.needs_ip_lookup(&c));
+    assert_eq!(router.route_resolved(&c, &ips), Decision::Outbound("proxy".into()));
+}
+
+#[test]
+fn unreadable_source_port_does_not_turn_into_a_catch_all() {
+    let rules = json!({"rules": [
+        {"sourcePort": "65536", "network": "tcp", "outboundTag": "direct"},
+        {"sourcePort": "200-100", "outboundTag": "block"}
+    ]});
+    let router = Router::new(&rules, &GeoData::default()).unwrap();
+    assert_eq!(router.warnings().iter().filter(|w| w.contains("unreadable sourcePort")).count(), 2);
+    assert_eq!(router.route(&ctx(None, "192.0.2.1", 443, None, None)), Decision::Default);
 }

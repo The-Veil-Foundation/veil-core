@@ -33,13 +33,56 @@ jobs:
       - name: Build x86_64
         run: cargo build --release --target x86_64-apple-darwin -p rv-desktop --bin veil-core
 
-      - name: Stage artifacts & checksums
+      - name: Stage artifacts
         run: |
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/veil-core dist/veil-core-darwin-arm64
           cp target/x86_64-apple-darwin/release/veil-core dist/veil-core-darwin-x86_64
           chmod +x dist/veil-core-darwin-*
-          (cd dist && shasum -a 256 veil-core-darwin-arm64 veil-core-darwin-x86_64 > SHA256SUMS)
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (arm64-v8a, armeabi-v7a, x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Android libraries
+        uses: ./.github/actions/build-android
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          (cd target/jniLibs && zip -r -X "$GITHUB_WORKSPACE/dist/veil-core-android-jniLibs.zip" .)
+          unzip -l dist/veil-core-android-jniLibs.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          chmod +x dist/veil-core-darwin-*
+          (cd dist && sha256sum veil-core-darwin-arm64 veil-core-darwin-x86_64 veil-core-android-jniLibs.zip > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
 
@@ -51,4 +94,5 @@ jobs:
           files: |
             dist/veil-core-darwin-arm64
             dist/veil-core-darwin-x86_64
+            dist/veil-core-android-jniLibs.zip
             dist/SHA256SUMS

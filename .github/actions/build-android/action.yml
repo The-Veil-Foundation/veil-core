@@ -1,0 +1,50 @@
+name: Build Android libraries
+description: Builds librynet.so for every Android ABI and checks it for the app.
+
+inputs:
+  ndk-version:
+    description: Android NDK version to install from the SDK manager
+    default: 29.0.14206865
+  abis:
+    description: Comma-separated Android ABIs
+    default: arm64-v8a,armeabi-v7a,x86_64
+  out:
+    description: Output jniLibs folder
+    default: target/jniLibs
+
+runs:
+  using: composite
+  steps:
+    - name: Install Android NDK ${{ inputs.ndk-version }}
+      shell: bash
+      run: |
+        yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${{ inputs.ndk-version }}" > /dev/null
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ inputs.ndk-version }}" >> "$GITHUB_ENV"
+
+    - name: Install Rust Android targets
+      shell: bash
+      run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: android
+
+    - name: Build
+      shell: bash
+      run: ./build-android.sh "${{ inputs.out }}" "${{ inputs.abis }}"
+
+    - name: Check ELF alignment and JNI exports
+      shell: bash
+      run: |
+        readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+        IFS=, read -ra abis <<< "${{ inputs.abis }}"
+        for abi in "${abis[@]}"; do
+          so="${{ inputs.out }}/$abi/librynet.so"
+          "$readelf" -lW "$so" | awk '$1 == "LOAD" && $NF != "0x4000" { bad = 1 } END { exit bad }' \
+            || { echo "::error::$so is not 16 KiB aligned"; exit 1; }
+          for fn in start stop sharing validate outbound version total; do
+            "$readelf" --dyn-syms -W "$so" | grep -q "Java_dev_yzewe_rynet_core_Native_${fn}\$" \
+              || { echo "::error::$so does not export Native.$fn"; exit 1; }
+          done
+          ls -l "$so"
+        done

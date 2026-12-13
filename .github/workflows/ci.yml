@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: >-
+          cargo test --locked
+          --features rv-android/plugins -p rv-android
+          -p rv-config -p rv-core -p rv-rules -p rv-stats -p rv-tun -p rv-desktop
+
+  build-android:
+    name: Build Android (arm64-v8a, armeabi-v7a, x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Android libraries
+        uses: ./.github/actions/build-android
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-jniLibs
+          path: target/jniLibs
+          if-no-files-found: error

@@ -4,9 +4,15 @@ set -euo pipefail
 OUT=${1:?jniLibs dir}
 [[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 IFS=, read -ra ABIS <<< "${2:-arm64-v8a}"
-NDK=${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/29.0.14206865}
+case "$(uname -s)" in
+  Darwin) HOST=darwin-x86_64; SDK_DEFAULT=$HOME/Library/Android/sdk ;;
+  Linux) HOST=linux-x86_64; SDK_DEFAULT=$HOME/Android/Sdk ;;
+  *) echo "unsupported build host $(uname -s)" >&2; exit 1 ;;
+esac
+SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$SDK_DEFAULT}}
+NDK=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$SDK/ndk/29.0.14206865}}
 API=${API:-24}
-TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+TC="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
 FLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--pack-dyn-relocs=android"
 NIGHTLY=${RYNET_NIGHTLY:-nightly}
 cd "$(dirname "$0")"
@@ -31,9 +37,10 @@ for abi in "${ABIS[@]}"; do
   esac
   compiler="$TC/$clang$API-clang"
   [[ -x "$compiler" ]] || { echo "Missing Android NDK compiler: $compiler" >&2; exit 1; }
-  key=${target//-/_}
-  export "CC_$key=$compiler" "AR_$key=$TC/llvm-ar"
-  export "CARGO_TARGET_${key^^}_LINKER=$compiler" "CARGO_TARGET_${key^^}_RUSTFLAGS=$FLAGS"
+  key=$(printf %s "$target" | tr 'a-z-' 'A-Z_')
+  lower=$(printf %s "$target" | tr '-' '_')
+  export "CC_$lower=$compiler" "AR_$lower=$TC/llvm-ar"
+  export "CARGO_TARGET_${key}_LINKER=$compiler" "CARGO_TARGET_${key}_RUSTFLAGS=$FLAGS"
   targets+=("$target")
   args+=(--target "$target")
 done

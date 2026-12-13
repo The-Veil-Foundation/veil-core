@@ -77,18 +77,20 @@ cargo build --release -p rv-desktop --bin veil-core
 ./target/release/veil-core ping -c ping.json
 ```
 
-Prebuilt macOS (`darwin-arm64` and `darwin-x86_64`) binaries with `SHA256SUMS` are published on [GitHub Releases](https://github.com/The-Veil-Foundation/veil-core/releases).
+Prebuilt macOS (`darwin-arm64` and `darwin-x86_64`) binaries and Android JNI libraries (`veil-core-android-jniLibs.zip`) with `SHA256SUMS` are published on [GitHub Releases](https://github.com/The-Veil-Foundation/veil-core/releases). CI builds the Android libraries for every push to `main` and every pull request.
 
 ### Android
 
-On Linux x86-64, install the Android NDK and the Rust Android targets.
-The default build targets API 24 and uses 16 KiB ELF segment alignment.
+On Linux or macOS, install the Android NDK and the Rust Android targets.
+The script finds the NDK through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, or NDK
+29.0.14206865 in the default SDK folder. The default build targets API 24 and
+uses 16 KiB ELF segment alignment.
 
 ```bash
-export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/29.0.14206865"
+export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/29.0.14206865"   # macOS: ~/Library/Android/sdk/ndk/...
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ./build-android.sh target/jniLibs arm64-v8a,armeabi-v7a,x86_64
-cargo test --locked -p rv-android --features plugins --lib
+cargo test --locked -p rv-android --features plugins --lib   # Linux host only
 ```
 
 Package `target/jniLibs/<abi>/librynet.so` in the Android app. Load it with
@@ -98,8 +100,9 @@ and service callbacks when shrinking the app. Android keeps its original
 Serialize calls using the same handle and discard the handle after stopping.
 
 The bindings support profile validation, outbound conversion, traffic totals,
-`geoip.dat` and `geosite.dat` lookups, and network changes. Proxy probes default
-to HEAD and accept `#get=1` for GET. Sharing runs on the active engine.
+`geoip.dat` and `geosite.dat` lookups, and network changes. `core.log` is written
+to `logDir` only when `debugLog` is on; otherwise warnings and errors go to logcat.
+Proxy probes default to HEAD and accept `#get=1` for GET. Sharing runs on the active engine.
 Pass a private IPv4 address, port and session password with descriptor `-1` for
 HTTP/SOCKS5 (user `veil`), a second TUN descriptor for packet forwarding, or
 `-2` to stop sharing.

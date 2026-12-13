@@ -83,11 +83,11 @@ Prebuilt macOS (`darwin-arm64` and `darwin-x86_64`) binaries and Android JNI lib
 
 On Linux or macOS, install the Android NDK and the Rust Android targets.
 The script finds the NDK through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, or NDK
-29.0.14206865 in the default SDK folder. The default build targets API 24 and
+30.0.16248370 in the default SDK folder. The default build targets API 24 and
 uses 16 KiB ELF segment alignment.
 
 ```bash
-export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/29.0.14206865"   # macOS: ~/Library/Android/sdk/ndk/...
+export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/30.0.16248370"   # macOS: ~/Library/Android/sdk/ndk/...
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ./build-android.sh target/jniLibs arm64-v8a,armeabi-v7a,x86_64
 cargo test --locked -p rv-android --features plugins --lib   # Linux host only

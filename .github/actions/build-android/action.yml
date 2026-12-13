@@ -4,7 +4,7 @@ description: Builds librynet.so for every Android ABI and checks it for the app.
 inputs:
   ndk-version:
     description: Android NDK version to install from the SDK manager
-    default: 29.0.14206865
+    default: 30.0.16248370
   abis:
     description: Comma-separated Android ABIs
     default: arm64-v8a,armeabi-v7a,x86_64
@@ -18,8 +18,10 @@ runs:
     - name: Install Android NDK ${{ inputs.ndk-version }}
       shell: bash
       run: |
-        yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${{ inputs.ndk-version }}" > /dev/null
-        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ inputs.ndk-version }}" >> "$GITHUB_ENV"
+        ndk="$ANDROID_HOME/ndk/${{ inputs.ndk-version }}"
+        { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${{ inputs.ndk-version }}" > /dev/null
+        test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" || { echo "::error::NDK ${{ inputs.ndk-version }} was not installed"; exit 1; }
+        echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
 
     - name: Install Rust Android targets
       shell: bash

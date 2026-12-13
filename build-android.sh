@@ -10,7 +10,7 @@ case "$(uname -s)" in
   *) echo "unsupported build host $(uname -s)" >&2; exit 1 ;;
 esac
 SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$SDK_DEFAULT}}
-NDK=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$SDK/ndk/29.0.14206865}}
+NDK=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$SDK/ndk/30.0.16248370}}
 API=${API:-24}
 TC="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
 FLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--pack-dyn-relocs=android"

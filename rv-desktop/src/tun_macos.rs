@@ -41,6 +41,7 @@ struct TunState {
     ifname: Option<String>,
     gateway: Option<String>,
     physical_if: Option<String>,
+    added_scoped_default: bool,
     direct_routes: Vec<String>,
     saved_dns: Vec<(String, Vec<String>)>,
     original_dns: Vec<IpAddr>,
@@ -50,6 +51,7 @@ static STATE: Mutex<TunState> = Mutex::new(TunState {
     ifname: None,
     gateway: None,
     physical_if: None,
+    added_scoped_default: false,
     direct_routes: Vec::new(),
     saved_dns: Vec::new(),
     original_dns: Vec::new(),
@@ -332,7 +334,10 @@ pub async fn config(
         return Err("TUN mode on macOS requires root privileges (run via VeilHelper)".into());
     }
     let (gateway, phys_if) = default_route().ok_or_else(|| "Could not determine default route on macOS".to_string())?;
-    refresh_physical_ifindex(&phys_if);
+    let phys_idx = refresh_physical_ifindex(&phys_if);
+    // Ensure the physical interface has an explicit ifscope default route so sockets
+    // bound via IP_BOUND_IF always resolve a route on phys_if even with 0.0.0.0/1 on utun.
+    let added_scoped_default = run_cmd("/sbin/route", &["-n", "add", "-ifscope", &phys_if, "default", &gateway]).is_ok();
 
     let (fd, ifname) = open_utun().map_err(|e| format!("open utun: {e}"))?;
     let mtu = if mtu == 0 { 1500 } else { mtu.clamp(1280, 9000) };
@@ -388,13 +393,14 @@ pub async fn config(
     {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.ifname = Some(ifname.clone());
-        st.gateway = Some(gateway);
+        st.gateway = Some(gateway.clone());
         st.physical_if = Some(phys_if.clone());
+        st.added_scoped_default = added_scoped_default;
         st.saved_dns = saved_dns;
         st.original_dns = original_dns.clone();
     }
 
-    tracing::info!(ifname = %ifname, physical = %phys_if, mtu, ?original_dns, "macOS utun configured");
+    tracing::info!(ifname = %ifname, physical = %phys_if, phys_idx, gateway = %gateway, added_scoped_default, mtu, ?original_dns, "macOS utun configured");
 
     Ok(rv_tun::Config {
         fd,
@@ -443,9 +449,15 @@ pub fn down() {
     for (service, prev) in st.saved_dns.drain(..) {
         set_dns_servers(&service, &prev);
     }
+    if st.added_scoped_default
+        && let Some(phys) = st.physical_if.as_deref()
+    {
+        let _ = run_cmd("/sbin/route", &["-n", "delete", "-ifscope", phys, "default"]);
+    }
     st.ifname = None;
     st.gateway = None;
     st.physical_if = None;
+    st.added_scoped_default = false;
     st.original_dns.clear();
     PHYSICAL_IFINDEX.store(0, Ordering::Relaxed);
 }

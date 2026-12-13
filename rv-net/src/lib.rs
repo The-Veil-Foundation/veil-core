@@ -460,12 +460,20 @@ async fn attempt(ip: IpAddr, port: u16, opts: &DialOptions) -> io::Result<TcpStr
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(e) => return Err(e),
+        Err(e) => {
+            if matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EHOSTUNREACH)) {
+                tracing::warn!(%ip, port, has_protect = opts.protect.is_some(), "tcp connect failed: {e}");
+            }
+            return Err(e);
+        }
     }
     let stream: std::net::TcpStream = socket.into();
     let stream = TcpStream::from_std(stream)?;
     stream.writable().await?;
     if let Some(e) = stream.take_error()? {
+        if matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EHOSTUNREACH)) {
+            tracing::warn!(%ip, port, has_protect = opts.protect.is_some(), "tcp connect async error: {e}");
+        }
         return Err(e);
     }
     Ok(stream)

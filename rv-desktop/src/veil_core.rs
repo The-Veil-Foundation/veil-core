@@ -163,13 +163,19 @@ fn build_engine(profile_val: &Value, options: &Value, use_tun: bool, geo_dir: &s
         let search = tun::search_domains();
         let _ = tunnel_dns(&mut profile, &opts, &search);
     }
+    let rules = match options.get("routingRules") {
+        None => &[][..],
+        Some(Value::Array(rules)) => rules.as_slice(),
+        Some(_) => return Err("options.routingRules must be an array".into()),
+    };
     let geo = if !geo_dir.is_empty() {
-        geodat::load_dat_dir(std::path::Path::new(geo_dir), &opts.user_rules, &raw)
+        let refs = format!("{raw}\n{}", json!(rules));
+        geodat::load_dat_dir(std::path::Path::new(geo_dir), &opts.user_rules, &refs)
     } else {
         rv_core::geo::GeoData::default()
     };
     let protect = use_tun.then(tun::protect);
-    let engine = Rc::new(Engine::new(&profile, &geo, protect, &opts).map_err(|e| e.to_string())?);
+    let engine = Rc::new(Engine::new_with_user_rules(&profile, &geo, protect, &opts, rules).map_err(|e| e.to_string())?);
     for w in &engine.warnings {
         tracing::warn!("{w}");
     }

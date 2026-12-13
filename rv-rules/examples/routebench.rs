@@ -18,8 +18,16 @@ fn main() {
     for _ in 0..5 {
         let t0 = Instant::now();
         for h in &hosts {
-            let c =
-                RouteCtx { domain: Some(h), ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None };
+            let c = RouteCtx {
+                domain: Some(h),
+                ip: None,
+                port: 443,
+                source_port: None,
+                network: Network::Tcp,
+                protocol: None,
+                inbound_tag: None,
+                process: None,
+            };
             std::hint::black_box(r.needs_ip_lookup(&c));
             std::hint::black_box(r.route(&c));
         }

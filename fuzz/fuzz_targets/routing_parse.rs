@@ -17,7 +17,16 @@ fuzz_target!(|data: &[u8]| {
         (None, Some("5.1.2.3".parse().unwrap()), 53, Network::Udp),
         (Some("x.example.cn"), Some("2a00::1".parse().unwrap()), 0, Network::Tcp),
     ] {
-        let ctx = RouteCtx { domain, ip, port, network, protocol: Some("http"), inbound_tag: Some("tun"), process: Some("org.app") };
+        let ctx = RouteCtx {
+            domain,
+            ip,
+            port,
+            source_port: Some(12),
+            network,
+            protocol: Some("http"),
+            inbound_tag: Some("tun"),
+            process: Some("org.app"),
+        };
         let _ = router.route(&ctx);
         let _ = router.needs_ip_lookup(&ctx);
         let _ = router.route_resolved(&ctx, &["5.5.5.5".parse().unwrap(), "fe80::1".parse().unwrap()]);

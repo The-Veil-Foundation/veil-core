@@ -170,6 +170,49 @@ impl AsyncWrite for Prefixed {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn http_proxy_uses_client_source_port_for_routing() {
+        use tokio::net::TcpListener;
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = target.local_addr().unwrap();
+        let mut allowed = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
+        let mut blocked = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
+        let (first, src) = proxy.accept().await.unwrap();
+        let (second, other) = proxy.accept().await.unwrap();
+        let port = allowed.local_addr().unwrap().port();
+        let opts = rv_core::engine::Options { user_rules: format!("SRC-PORT,{port},DIRECT\nMATCH,REJECT"), ..Default::default() };
+        let p = rv_config::parse_subscription(r#"{"outbounds":[{"protocol":"freedom","tag":"direct"}]}"#).unwrap().remove(0);
+        let e = Engine::new(&p, &Default::default(), None, &opts).unwrap();
+        let request = format!("GET http://{dst}/ok HTTP/1.1\r\nHost: {dst}\r\n\r\n");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            blocked.write_all(request.as_bytes()).await.unwrap();
+            handle(&e, second, other).await.unwrap();
+            let mut buf = [0; 1];
+            assert_eq!(blocked.read(&mut buf).await.unwrap(), 0);
+
+            allowed.write_all(request.as_bytes()).await.unwrap();
+            let server = async {
+                let (mut stream, _) = target.accept().await.unwrap();
+                let expected = format!("GET /ok HTTP/1.1\r\nHost: {dst}\r\nConnection: close\r\n\r\n");
+                let mut head = vec![0; expected.len()];
+                stream.read_exact(&mut head).await.unwrap();
+                assert_eq!(head, expected.as_bytes());
+                stream.write_all(b"ok").await.unwrap();
+            };
+            let client = async {
+                let mut reply = [0; 2];
+                allowed.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"ok");
+                allowed.shutdown().await.unwrap();
+            };
+            let (result, (), ()) = tokio::join!(handle(&e, first, src), server, client);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn host_port() {
         assert_eq!(split_host_port("example.com:8443", 443), ("example.com".into(), 8443));

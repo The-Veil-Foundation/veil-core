@@ -72,8 +72,16 @@ mod tests {
         let tr = rv_rules::mihomo::translate(text, &t);
         assert!(tr.warnings.is_empty(), "{:?}", tr.warnings);
         let r = Router::new(&serde_json::json!({ "rules": tr.rules }), &Default::default()).unwrap();
-        let ctx =
-            RouteCtx { domain: Some("example.com"), ip: None, port, network, protocol: None, inbound_tag: None, process: Some(process) };
+        let ctx = RouteCtx {
+            domain: Some("example.com"),
+            ip: None,
+            port,
+            source_port: None,
+            network,
+            protocol: None,
+            inbound_tag: None,
+            process: Some(process),
+        };
         match r.route(&ctx) {
             rv_rules::Decision::Outbound(t) => t,
             _ => "none".into(),

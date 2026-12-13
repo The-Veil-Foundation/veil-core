@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "rv-android"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "android_logger",
  "jni",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "rv-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rv-config",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "rv-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hex",
@@ -1720,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "rv-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64",
@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "rv-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "ksni",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "rv-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rv-config",
@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "rv-ios"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "log",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "rv-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "h2",
@@ -1839,11 +1839,11 @@ dependencies = [
 
 [[package]]
 name = "rv-plugin-abi"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rv-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "regex-lite",
@@ -1855,14 +1855,14 @@ dependencies = [
 
 [[package]]
 name = "rv-stats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rv-tls"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "brotli-decompressor",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "rv-tun"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rv-stats",
@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "rv-vless"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "rand",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "rv-xhttp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-compression",
  "base64",

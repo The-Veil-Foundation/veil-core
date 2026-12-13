@@ -24,6 +24,8 @@ pub struct RouteCtx<'a> {
     pub domain: Option<&'a str>,
     pub ip: Option<IpAddr>,
     pub port: u16,
+    /// Port of the incoming client flow, absent for synthetic lookups.
+    pub source_port: Option<u16>,
     pub network: Network,
     pub protocol: Option<&'a str>,
     pub inbound_tag: Option<&'a str>,
@@ -339,7 +341,7 @@ struct Rule {
 }
 impl Rule {
     fn may_catch(&self, four: bool, r: IpRange) -> bool {
-        if !self.source_ports.is_empty() || (self.ip_present && self.ips.is_empty()) {
+        if self.ip_present && self.ips.is_empty() {
             return false;
         }
         self.ips.is_empty() || self.ips.iter().any(|m| m.may_match(four, r))
@@ -352,6 +354,10 @@ impl Rule {
             None => m.is_match(d),
         }
     }
+    fn matches_source_port(&self, port: Option<u16>) -> bool {
+        self.source_ports.is_empty() || port.is_some_and(|p| port_contains(&self.source_ports, p))
+    }
+
     fn matches(&self, c: &RouteCtx<'_>) -> bool {
         if self.domain_present && !c.domain.is_some_and(|d| self.domain_match(d)) {
             return false;
@@ -365,7 +371,7 @@ impl Rule {
         if !self.ports.is_empty() && !port_contains(&self.ports, c.port) {
             return false;
         }
-        if !self.source_ports.is_empty() {
+        if !self.matches_source_port(c.source_port) {
             return false;
         }
         if !self.networks.is_empty() && !self.networks.contains(&c.network) {
@@ -648,10 +654,9 @@ impl Router {
                 continue;
             }
             let source_ports = v.get("sourcePort").map(port_ranges).unwrap_or_default();
-            if !source_ports.is_empty() {
-                warnings.push(format!(
-                    "rule {idx}: sourcePort cannot be evaluated because RouteCtx has no source port; such rules will not match"
-                ));
+            if v.get("sourcePort").is_some_and(|p| !p.is_null()) && source_ports.is_empty() {
+                warnings.push(format!("rule {idx}: unreadable sourcePort {}; rule ignored", v["sourcePort"]));
+                continue;
             }
             let networks: Vec<Network> = field(v, "network")
                 .iter()
@@ -740,6 +745,9 @@ impl Router {
             DomainStrategy::IpIfNonMatch => self.route(ctx) == Decision::Default,
             DomainStrategy::IpOnDemand => {
                 for r in &self.rules {
+                    if !r.matches_source_port(ctx.source_port) {
+                        continue;
+                    }
                     if r.domain_present && !ctx.domain.is_some_and(|d| r.domain_match(d)) {
                         continue;
                     }
@@ -862,6 +870,7 @@ mod tests {
         for before in [
             json!({ "domain": ["domain:example.com"], "outboundTag": "proxy" }),
             json!({ "port": "443", "outboundTag": "block" }),
+            json!({ "ip": ["10.9.0.0/16"], "sourcePort": "1000", "outboundTag": "proxy" }),
             json!({ "processName": ["curl"], "outboundTag": "proxy" }),
             json!({ "ip": ["10.0.0.0/8"], "port": "53", "balancerTag": "b" }),
             json!({ "ip": ["!192.168.0.0/16"], "outboundTag": "proxy" }),
@@ -871,7 +880,7 @@ mod tests {
         assert_eq!(
             direct(json!([
                 { "ip": ["!10.0.0.0/8"], "outboundTag": "proxy" },
-                { "ip": ["10.9.0.0/16"], "sourcePort": "1000", "outboundTag": "proxy" },
+                { "ip": ["10.8.0.0/16"], "sourcePort": "1000", "outboundTag": "proxy" },
                 { "domain": ["domain:example.com"], "outboundTag": "direct" },
                 { "ip": ["10.9.0.0/16"], "outboundTag": "direct" },
             ])),
@@ -879,6 +888,7 @@ mod tests {
         );
         for rule in [
             json!({ "ip": ["10.9.0.0/16"], "port": "80", "outboundTag": "direct" }),
+            json!({ "ip": ["10.9.0.0/16"], "sourcePort": "80", "outboundTag": "direct" }),
             json!({ "ip": ["10.9.0.0/16"], "network": "udp", "outboundTag": "direct" }),
             json!({ "ip": ["10.9.0.0/16"], "domain": ["domain:lan"], "outboundTag": "direct" }),
             json!({ "ip": ["10.9.0.0/16", "geoip:private"], "outboundTag": "direct" }),

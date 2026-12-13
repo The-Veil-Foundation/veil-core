@@ -33,6 +33,7 @@ pub fn local_first(engine: &Engine, target: rv_core::engine::DnsTarget, system: 
         domain: Some(name),
         ip: None,
         port: 443,
+        source_port: None,
         network: rv_rules::Network::Tcp,
         protocol: None,
         inbound_tag: None,

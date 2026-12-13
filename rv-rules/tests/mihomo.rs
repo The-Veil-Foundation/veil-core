@@ -22,7 +22,7 @@ fn common_mappings_and_targets() {
     assert_eq!(t.rules[8]["sourcePort"], "12");
     assert_eq!(t.rules[9]["network"], "udp");
     assert_eq!(t.rules[10]["outboundTag"], "block");
-    assert!(t.warnings.iter().any(|w| w.contains("sourcePort")));
+    assert!(!t.warnings.iter().any(|w| w.contains("sourcePort")));
     assert!(t.warnings.iter().any(|w| w.contains("IP-ASN")));
     assert_eq!(t.warnings.iter().filter(|w| w.contains("unknown target")).count(), 1)
 }
@@ -58,6 +58,7 @@ fn process_name_proxy_and_block_are_rules() {
         domain: None,
         ip: Some("93.184.216.34".parse::<IpAddr>().unwrap()),
         port: 443,
+        source_port: None,
         network: Network::Tcp,
         protocol: None,
         inbound_tag: None,
@@ -80,6 +81,7 @@ fn translated_rules_precede_subscription_and_final_catches_remaining() {
         domain,
         ip: Some("93.184.216.34".parse::<IpAddr>().unwrap()),
         port: 443,
+        source_port: None,
         network: Network::Tcp,
         protocol: None,
         inbound_tag: None,
@@ -114,4 +116,28 @@ fn rule_set_formats_and_detection() {
     let (d, i) = parse_rule_set("10.2.0.0/16\n192.0.2.1", None);
     assert!(d.is_empty());
     assert_eq!(i.len(), 2)
+}
+
+#[test]
+fn src_port_lists_and_ranges_respect_rule_order() {
+    let t = translate("AND,((SRC-PORT,12/40-42),(DST-PORT,443)),REJECT\nSRC-PORT,40-42,DIRECT\nMATCH,PROXY", &targets());
+    assert!(t.warnings.is_empty(), "{:?}", t.warnings);
+    let router = Router::new(&json!({"rules": t.rules}), &GeoData::default()).unwrap();
+    let route = |source_port, port| {
+        router.route(&RouteCtx {
+            domain: None,
+            ip: None,
+            port,
+            source_port,
+            network: Network::Udp,
+            protocol: None,
+            inbound_tag: None,
+            process: None,
+        })
+    };
+    assert_eq!(route(Some(12), 443), Decision::Outbound("block".into()));
+    assert_eq!(route(Some(40), 443), Decision::Outbound("block".into()));
+    assert_eq!(route(Some(42), 80), Decision::Outbound("direct".into()));
+    assert_eq!(route(Some(443), 42), Decision::Outbound("proxy".into()));
+    assert_eq!(route(None, 443), Decision::Outbound("proxy".into()));
 }

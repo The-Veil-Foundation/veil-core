@@ -56,7 +56,7 @@ fn probe_started_before_a_network_change_does_not_override_the_new_one() {
             RoutingMode::Subscription,
         ));
         let ctx = rv_rules::RouteCtx {
-            domain: Some("example.com"), ip: None, port: 443, network: rv_rules::Network::Tcp, protocol: None, inbound_tag: None, process: None,
+            domain: Some("example.com"), ip: None, port: 443, source_port: None, network: rv_rules::Network::Tcp, protocol: None, inbound_tag: None, process: None,
         };
         let name = |o: Out| match o {
             Out::Proxy(_) => "proxy",

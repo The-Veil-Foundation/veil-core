@@ -56,7 +56,7 @@ impl Ctx<'_> {
     }
 }
 
-fn condition(kind: &str, value: &str, line: usize, cx: &mut Ctx<'_>) -> Result<Vec<Cond>, String> {
+fn condition(kind: &str, value: &str) -> Result<Vec<Cond>, String> {
     let list = |s: String| json!([s]);
     Ok(match kind {
         "DOMAIN" => vec![("domain", list(format!("full:{}", value.to_ascii_lowercase())))],
@@ -71,10 +71,7 @@ fn condition(kind: &str, value: &str, line: usize, cx: &mut Ctx<'_>) -> Result<V
         }
         "GEOIP" => vec![("ip", list(format!("geoip:{}", value.to_ascii_lowercase())))],
         "DST-PORT" => vec![("port", json!(value.replace('/', ",")))],
-        "SRC-PORT" => {
-            cx.out.warnings.push(format!("line {line}: SRC-PORT → sourcePort, which our core cannot match"));
-            vec![("sourcePort", json!(value.replace('/', ",")))]
-        }
+        "SRC-PORT" => vec![("sourcePort", json!(value.replace('/', ",")))],
         "NETWORK" => {
             let v = value.to_ascii_lowercase();
             if v != "tcp" && v != "udp" {
@@ -121,7 +118,7 @@ fn sub_rules(s: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn translate_line(line_no: usize, line: &str, cx: &mut Ctx<'_>) -> Result<(), String> {
+fn translate_line(line: &str, cx: &mut Ctx<'_>) -> Result<(), String> {
     let parts = split_top(line);
     let parts: Vec<&str> = parts.iter().map(|p| p.trim()).collect();
     let kind = parts.first().map(|k| k.to_ascii_uppercase()).unwrap_or_default();
@@ -165,7 +162,7 @@ fn translate_line(line_no: usize, line: &str, cx: &mut Ctx<'_>) -> Result<(), St
                     sp.first().map(|k| k.trim().to_ascii_uppercase()).unwrap_or_default(),
                     sp.get(1).map(|v| v.trim().to_string()).unwrap_or_default(),
                 );
-                all.push(condition(&k, &v, line_no, cx)?);
+                all.push(condition(&k, &v)?);
             }
             let tag = cx.tag(target);
             if kind == "OR" {
@@ -186,7 +183,7 @@ fn translate_line(line_no: usize, line: &str, cx: &mut Ctx<'_>) -> Result<(), St
         "NOT" => return Err("NOT is not supported".into()),
         _ => {
             let (value, target) = (parts.get(1).ok_or("no value")?, parts.get(2).ok_or("no target")?);
-            let conds = condition(&kind, value, line_no, cx)?;
+            let conds = condition(&kind, value)?;
             let tag = cx.tag(target);
             cx.out.rules.push(rule(conds, &tag));
         }
@@ -205,7 +202,7 @@ pub fn translate(text: &str, targets: &Targets) -> Translated {
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
-        if let Err(e) = translate_line(i + 1, s, &mut cx) {
+        if let Err(e) = translate_line(s, &mut cx) {
             cx.out.warnings.push(format!("line {}: {e}", i + 1));
         }
     }

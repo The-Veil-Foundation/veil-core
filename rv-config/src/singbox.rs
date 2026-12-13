@@ -8,7 +8,8 @@ pub fn parse(v: &Value) -> Vec<Value> {
     let mut groups = Vec::new();
     let mut servers = Vec::new();
     for c in configs {
-        let obs: Vec<&Value> = c.get("outbounds").and_then(Value::as_array).into_iter().flatten().collect();
+        let mut obs: Vec<&Value> = c.get("outbounds").and_then(Value::as_array).into_iter().flatten().collect();
+        obs.extend(c.get("endpoints").and_then(Value::as_array).into_iter().flatten());
         let by_tag = |t: &str| obs.iter().copied().find(|o| tag(o) == t);
         for o in &obs {
             match kind(o) {
@@ -121,6 +122,9 @@ fn proxy(o: &Value, tag: &str) -> Value {
             json!({"tag":tag,"protocol":kind(o),"settings":settings,"streamSettings":stream(o)})
         }
         "hysteria2" => hysteria2(o, tag),
+        "tuic" => tuic(o, tag),
+        "anytls" => anytls(o, tag),
+        "wireguard" => wireguard(o, tag),
         "shadowsocks" => shadowsocks(o, tag),
         other => {
             let mut settings = o.as_object().cloned().unwrap_or_default();
@@ -294,6 +298,65 @@ fn hysteria2(o: &Value, tag: &str) -> Value {
     })
 }
 
+fn tuic(o: &Value, tag: &str) -> Value {
+    let tls = o.get("tls").unwrap_or(&Value::Null);
+    let mut ts = json!({
+        "serverName": if s(tls, "server_name").is_empty() { s(o, "server") } else { s(tls, "server_name") },
+        "alpn": alpn(tls).unwrap_or_else(|| json!(["h3"])),
+        "allowInsecure": tls.get("insecure").and_then(Value::as_bool).unwrap_or(false),
+    });
+    if ts["serverName"] == "" {
+        ts.as_object_mut().unwrap().remove("serverName");
+    }
+    json!({
+        "tag": tag,
+        "protocol": "tuic",
+        "settings": {
+            "address": s(o, "server"),
+            "port": port(o),
+            "uuid": s(o, "uuid"),
+            "password": s(o, "password"),
+            "congestion_control": o.get("congestion_control").and_then(Value::as_str).unwrap_or("bbr"),
+            "udp_relay_mode": o.get("udp_relay_mode").and_then(Value::as_str).unwrap_or("native")
+        },
+        "streamSettings": {
+            "network": "tcp",
+            "security": "tls",
+            "tlsSettings": ts
+        }
+    })
+}
+
+fn anytls(o: &Value, tag: &str) -> Value {
+    let mut settings = json!({
+        "address": s(o, "server"),
+        "port": port(o),
+        "password": s(o, "password")
+    });
+    for k in ["idle_session_check_interval", "idle_session_timeout", "min_idle_session"] {
+        if let Some(v) = o.get(k) {
+            settings[k] = v.clone();
+        }
+    }
+    json!({
+        "tag": tag,
+        "protocol": "anytls",
+        "settings": settings,
+        "streamSettings": stream(o)
+    })
+}
+
+fn wireguard(o: &Value, tag: &str) -> Value {
+    let mut settings = o.as_object().cloned().unwrap_or_default();
+    settings.remove("type");
+    settings.remove("tag");
+    json!({
+        "tag": tag,
+        "protocol": "wireguard",
+        "settings": Value::Object(settings)
+    })
+}
+
 pub(crate) fn plugin_stream(plugin: &str, opts: &[(&str, &str)]) -> Value {
     let settings: Map<String, Value> = opts
         .iter()
@@ -417,5 +480,50 @@ mod tests {
         assert!(ps[1].main_outbound().is_some());
         assert!(ps[3].main_outbound().is_some(), "hysteria2: {:?}", ps[3].outbounds[0].kind);
         assert!(ps[5].main_outbound().is_some(), "ss: {:?}", ps[5].outbounds[0].kind);
+    }
+
+    #[test]
+    fn tuic_anytls_and_wireguard_endpoint_parse() {
+        let cfg = r#"{
+            "endpoints": [{
+                "type": "wireguard",
+                "tag": "wg-out",
+                "address": ["10.0.0.2/32"],
+                "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "peers": [{
+                    "address": "1.2.3.4",
+                    "port": 51820,
+                    "public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                    "reserved": [1, 2, 3]
+                }]
+            }],
+            "outbounds": [
+                {
+                    "type": "tuic",
+                    "tag": "tuic-out",
+                    "server": "tuic.example.com",
+                    "server_port": 8443,
+                    "uuid": "11111111-2222-3333-4444-555555555555",
+                    "password": "secret",
+                    "congestion_control": "bbr",
+                    "udp_relay_mode": "native",
+                    "tls": { "enabled": true, "server_name": "tuic.example.com", "alpn": ["h3"] }
+                },
+                {
+                    "type": "anytls",
+                    "tag": "anytls-out",
+                    "server": "anytls.example.com",
+                    "server_port": 443,
+                    "password": "pass",
+                    "tls": { "enabled": true, "server_name": "anytls.example.com", "alpn": ["h2", "http/1.1"] }
+                },
+                { "type": "direct", "tag": "direct" }
+            ]
+        }"#;
+        let ps = crate::parse_subscription(cfg).unwrap();
+        assert_eq!(ps.len(), 3);
+        assert!(matches!(ps[0].outbounds[0].kind, crate::OutboundKind::Tuic(_)));
+        assert!(matches!(ps[1].outbounds[0].kind, crate::OutboundKind::AnyTls(_)));
+        assert!(matches!(ps[2].outbounds[0].kind, crate::OutboundKind::WireGuard(_)));
     }
 }

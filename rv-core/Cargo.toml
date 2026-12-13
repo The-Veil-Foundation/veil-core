@@ -41,12 +41,12 @@ tracing = "0.1.44"
 ml-dsa = "0.1.1"
 rv-plugin-abi = { path = "../rv-plugin-abi", optional = true }
 wasmi = { version = "2.0.0", default-features = false, features = ["std", "validate", "portable-dispatch"], optional = true }
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"], optional = true }
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
 chacha20 = { version = "0.10.2", features = ["xchacha"], optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 
 [features]
-plugins = ["dep:rv-plugin-abi", "dep:wasmi", "dep:smoltcp", "dep:chacha20", "dep:serde"]
+plugins = ["dep:rv-plugin-abi", "dep:wasmi", "dep:chacha20", "dep:serde"]
 
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["test-util"] }

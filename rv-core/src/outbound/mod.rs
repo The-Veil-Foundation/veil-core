@@ -1,11 +1,14 @@
+pub mod anytls;
 pub mod basic;
 pub mod dial;
 pub mod hysteria;
 pub mod shadowsocks;
 pub mod trojan;
+pub mod tuic;
 pub mod vless;
 pub mod vless_enc;
 pub mod vmess;
+pub mod wireguard;
 
 use std::io;
 use std::net::SocketAddr;
@@ -28,6 +31,9 @@ pub enum Proxy {
     Vmess(vmess::VmessOutbound),
     Trojan(trojan::TrojanOutbound),
     Hysteria(Rc<hysteria::Client>),
+    Tuic(Rc<tuic::Client>),
+    AnyTls(Rc<anytls::Client>),
+    WireGuard(Rc<wireguard::Client>),
     Shadowsocks(shadowsocks::ShadowsocksOutbound),
     #[cfg(feature = "plugins")]
     Plugin(crate::plugin::outbound::PluginOutbound),
@@ -49,6 +55,9 @@ impl Proxy {
                 }
                 Ok(Self::Hysteria(hysteria::Client::new(ob, h, protect)?))
             }
+            OutboundKind::Tuic(t) => Ok(Self::Tuic(tuic::Client::new(ob, t, protect)?)),
+            OutboundKind::AnyTls(a) => Ok(Self::AnyTls(anytls::Client::new(profile, ob, a, protect)?)),
+            OutboundKind::WireGuard(w) => Ok(Self::WireGuard(wireguard::Client::new(ob, w, protect)?)),
             OutboundKind::Shadowsocks(s) => Ok(Self::Shadowsocks(shadowsocks::ShadowsocksOutbound::new(profile, ob, s, protect)?)),
             #[cfg(feature = "plugins")]
             OutboundKind::Plugin { protocol, settings } => {
@@ -70,6 +79,9 @@ impl Proxy {
             Self::Vmess(v) => v.open(Command::Tcp, dest, port).await,
             Self::Trojan(t) => t.connect(dest, port).await,
             Self::Hysteria(h) => h.connect(dest, port).await,
+            Self::Tuic(t) => t.connect(dest, port).await,
+            Self::AnyTls(a) => a.connect(dest, port).await,
+            Self::WireGuard(w) => w.connect(dest, port).await,
             Self::Shadowsocks(s) => s.connect(dest, port).await,
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.connect(dest, port).await,
@@ -80,7 +92,7 @@ impl Proxy {
         match self {
             Self::Basic(p) => p.udp_allowed(),
             Self::Vless(v) => v.udp_allowed(port),
-            Self::Vmess(_) | Self::Trojan(_) | Self::Hysteria(_) => true,
+            Self::Vmess(_) | Self::Trojan(_) | Self::Hysteria(_) | Self::Tuic(_) | Self::AnyTls(_) | Self::WireGuard(_) => true,
             Self::Shadowsocks(s) => s.udp_allowed(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.udp_allowed(),
@@ -94,6 +106,9 @@ impl Proxy {
             Self::Vmess(v) => v.stream().reset(),
             Self::Trojan(t) => t.stream().reset(),
             Self::Hysteria(h) => h.reset(),
+            Self::Tuic(t) => t.reset(),
+            Self::AnyTls(a) => a.reset(),
+            Self::WireGuard(w) => w.reset(),
             Self::Shadowsocks(s) => s.stream().reset(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.reset(),
@@ -123,6 +138,9 @@ impl Proxy {
             Self::Vmess(v) => v.udp_session_id(first, rx, reply, gid).await,
             Self::Trojan(t) => t.udp_session(first, rx, reply).await,
             Self::Hysteria(h) => h.udp_session(first, rx, reply).await,
+            Self::Tuic(t) => t.udp_session(first, rx, reply).await,
+            Self::AnyTls(a) => a.udp_session(first, rx, reply).await,
+            Self::WireGuard(w) => w.udp_session(first, rx, reply).await,
             Self::Shadowsocks(s) => s.udp_session(first, rx, reply).await,
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.udp_session(first, rx, reply).await,

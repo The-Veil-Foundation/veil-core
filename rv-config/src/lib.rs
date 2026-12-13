@@ -103,6 +103,9 @@ pub enum OutboundKind {
     Vless(Vless),
     Vmess(Vmess),
     Hysteria2(Hysteria2),
+    Tuic(Tuic),
+    AnyTls(AnyTls),
+    WireGuard(WireGuard),
     Trojan(Trojan),
     Shadowsocks(Shadowsocks),
     Socks(Socks),
@@ -121,6 +124,9 @@ impl OutboundKind {
             Self::Vless(_)
             | Self::Vmess(_)
             | Self::Hysteria2(_)
+            | Self::Tuic(_)
+            | Self::AnyTls(_)
+            | Self::WireGuard(_)
             | Self::Trojan(_)
             | Self::Shadowsocks(_)
             | Self::Socks(_)
@@ -136,6 +142,9 @@ impl OutboundKind {
             Self::Vless(v) => Some((&v.address, v.port)),
             Self::Vmess(v) => Some((&v.address, v.port)),
             Self::Hysteria2(h) => Some((&h.address, h.port)),
+            Self::Tuic(t) => Some((&t.address, t.port)),
+            Self::AnyTls(a) => Some((&a.address, a.port)),
+            Self::WireGuard(w) => Some((&w.address, w.port)),
             Self::Trojan(t) => Some((&t.address, t.port)),
             Self::Shadowsocks(s) => Some((&s.address, s.port)),
             Self::Socks(s) => Some((&s.server.address, s.server.port)),
@@ -254,6 +263,38 @@ pub struct Hysteria2 {
     pub address: String,
     pub port: u16,
     pub auth: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Tuic {
+    pub address: String,
+    pub port: u16,
+    pub uuid: [u8; 16],
+    pub password: String,
+    pub congestion_control: String,
+    pub udp_relay_mode: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnyTls {
+    pub address: String,
+    pub port: u16,
+    pub password: String,
+    pub idle_session_check_interval: u64,
+    pub idle_session_timeout: u64,
+    pub min_idle_session: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WireGuard {
+    pub address: String,
+    pub port: u16,
+    pub private_key: [u8; 32],
+    pub peer_public_key: [u8; 32],
+    pub preshared_key: Option<[u8; 32]>,
+    pub local_addresses: Vec<String>,
+    pub mtu: usize,
+    pub reserved: [u8; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -757,6 +798,9 @@ pub fn plugin_protocol(name: &str) -> bool {
                 | "hysteria"
                 | "hysteria2"
                 | "hy2"
+                | "tuic"
+                | "anytls"
+                | "wireguard"
                 | "freedom"
                 | "blackhole"
                 | "dns"
@@ -825,6 +869,9 @@ fn try_outbound(v: Value) -> Result<Outbound, String> {
                 OutboundKind::Hysteria2(Hysteria2 { address: s.address, port: s.port, auth })
             }
         }
+        "tuic" => OutboundKind::Tuic(convert_tuic(&settings)?),
+        "anytls" => OutboundKind::AnyTls(convert_anytls(&settings)?),
+        "wireguard" => OutboundKind::WireGuard(convert_wireguard(&settings)?),
         "trojan" => {
             let s: raw::ServerList<raw::TrojanServer> = serde_json::from_value(settings).map_err(|e| e.to_string())?;
             let t = s.servers.into_iter().next().ok_or("trojan: no servers")?;
@@ -931,6 +978,147 @@ fn try_outbound(v: Value) -> Result<Outbound, String> {
     let reject_udp443 =
         o.mux.is_some_and(|m| m.enabled && (m.xudp_proxy_udp443.is_empty() || m.xudp_proxy_udp443.eq_ignore_ascii_case("reject")));
     Ok(Outbound { tag, kind, stream, reject_udp443 })
+}
+
+fn convert_tuic(settings: &Value) -> Result<Tuic, String> {
+    let address = settings
+        .get("address")
+        .or_else(|| settings.get("server"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("tuic: missing address")?
+        .to_string();
+    let port = settings
+        .get("port")
+        .or_else(|| settings.get("server_port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .ok_or("tuic: invalid port")?;
+    let uuid_str = settings.get("uuid").and_then(Value::as_str).ok_or("tuic: missing uuid")?;
+    let uuid = parse_uuid(uuid_str)?;
+    let password = settings.get("password").and_then(Value::as_str).unwrap_or_default().to_string();
+    let congestion_control = settings
+        .get("congestion_control")
+        .or_else(|| settings.get("congestionControl"))
+        .and_then(Value::as_str)
+        .unwrap_or("bbr")
+        .to_ascii_lowercase();
+    let udp_relay_mode = settings
+        .get("udp_relay_mode")
+        .or_else(|| settings.get("udpRelayMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("native")
+        .to_ascii_lowercase();
+    Ok(Tuic { address, port, uuid, password, congestion_control, udp_relay_mode })
+}
+
+fn convert_anytls(settings: &Value) -> Result<AnyTls, String> {
+    let address = settings
+        .get("address")
+        .or_else(|| settings.get("server"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("anytls: missing address")?
+        .to_string();
+    let port = settings
+        .get("port")
+        .or_else(|| settings.get("server_port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .ok_or("anytls: invalid port")?;
+    let password = settings
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("anytls: missing password")?
+        .to_string();
+    let idle_session_check_interval =
+        settings.get("idle_session_check_interval").and_then(Value::as_u64).unwrap_or(30);
+    let idle_session_timeout =
+        settings.get("idle_session_timeout").and_then(Value::as_u64).unwrap_or(30);
+    let min_idle_session = settings.get("min_idle_session").and_then(Value::as_u64).unwrap_or(0) as usize;
+    Ok(AnyTls {
+        address,
+        port,
+        password,
+        idle_session_check_interval,
+        idle_session_timeout,
+        min_idle_session,
+    })
+}
+
+fn decode_wg_key(s: &str) -> Result<[u8; 32], String> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(s.trim())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s.trim()))
+        .map_err(|_| "wireguard: invalid base64 key".to_string())?;
+    raw.try_into().map_err(|_| "wireguard: key must be 32 bytes".to_string())
+}
+
+fn convert_wireguard(settings: &Value) -> Result<WireGuard, String> {
+    let peer = settings.get("peers").and_then(Value::as_array).and_then(|a| a.first());
+    let address = peer
+        .and_then(|p| p.get("address").or_else(|| p.get("server")))
+        .or_else(|| settings.get("server"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("wireguard: missing peer address")?
+        .to_string();
+    let port = peer
+        .and_then(|p| p.get("port").or_else(|| p.get("server_port")))
+        .or_else(|| settings.get("server_port"))
+        .or_else(|| settings.get("port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .ok_or("wireguard: invalid peer port")?;
+    let private_key = decode_wg_key(
+        settings
+            .get("private_key")
+            .or_else(|| settings.get("secretKey"))
+            .and_then(Value::as_str)
+            .ok_or("wireguard: missing private_key")?,
+    )?;
+    let peer_public_key = decode_wg_key(
+        peer.and_then(|p| p.get("public_key").or_else(|| p.get("publicKey")))
+            .or_else(|| settings.get("peer_public_key"))
+            .and_then(Value::as_str)
+            .ok_or("wireguard: missing peer public_key")?,
+    )?;
+    let preshared_key = peer
+        .and_then(|p| p.get("pre_shared_key").or_else(|| p.get("preSharedKey")))
+        .or_else(|| settings.get("pre_shared_key"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(decode_wg_key)
+        .transpose()?;
+    let local_addresses: Vec<String> = match settings.get("address").or_else(|| settings.get("local_address")) {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
+        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        _ => vec!["10.0.0.2/32".into()],
+    };
+    let mtu = settings.get("mtu").and_then(Value::as_u64).unwrap_or(1408).clamp(1280, 1500) as usize;
+    let mut reserved = [0u8; 3];
+    if let Some(arr) = peer.and_then(|p| p.get("reserved")).or_else(|| settings.get("reserved")).and_then(Value::as_array)
+        && arr.len() == 3
+    {
+        for (i, v) in arr.iter().enumerate() {
+            reserved[i] = v.as_u64().and_then(|n| u8::try_from(n).ok()).unwrap_or(0);
+        }
+    }
+    Ok(WireGuard {
+        address,
+        port,
+        private_key,
+        peer_public_key,
+        preshared_key,
+        local_addresses,
+        mtu,
+        reserved,
+    })
 }
 
 fn convert_proxy_server(settings: &Value) -> Result<ProxyServer, String> {

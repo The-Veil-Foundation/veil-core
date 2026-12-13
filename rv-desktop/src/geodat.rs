@@ -325,6 +325,71 @@ fn ips(dat: &[u8], wanted: &HashSet<String>) -> Result<HashMap<String, Vec<Strin
     Ok(out)
 }
 
+/// Loads `geosite.dat` and `geoip.dat` (plus any `.list` files) from `dir`,
+/// decoding only the category/country tags actually referenced by `user_rules`
+/// and `profile_json`. Keeps startup fast and memory usage minimal.
+pub fn load_dat_dir(dir: &Path, user_rules: &str, profile_json: &str) -> rv_core::geo::GeoData {
+    let mut geo = rv_core::geo::load_dir(dir);
+    let mut wanted_sites: HashSet<String> = HashSet::new();
+    let mut wanted_ips: HashSet<String> = HashSet::new();
+
+    for line in user_rules.lines() {
+        let mut parts = line.split(',').map(str::trim);
+        let Some(kind) = parts.next() else { continue };
+        let Some(tag) = parts.next().filter(|s| !s.is_empty()) else { continue };
+        let tag = tag.trim_start_matches('!').to_ascii_lowercase();
+        if kind.eq_ignore_ascii_case("GEOSITE") {
+            wanted_sites.insert(tag);
+        } else if kind.eq_ignore_ascii_case("GEOIP") && tag != "private" {
+            wanted_ips.insert(tag);
+        }
+    }
+    for (kind, _, name) in refs(profile_json) {
+        if kind == "geosite" {
+            wanted_sites.insert(name);
+        } else if kind == "geoip" && name != "private" {
+            wanted_ips.insert(name);
+        }
+    }
+
+    if !wanted_sites.is_empty() {
+        let path = dir.join("geosite.dat");
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() <= MAX_DAT
+            && let Ok(dat) = std::fs::read(&path)
+        {
+            match sites(&dat, &wanted_sites) {
+                Ok(map) => {
+                    for (tag, list) in map {
+                        geo.geosite.insert(tag, list);
+                    }
+                }
+                Err(e) => tracing::warn!("geosite.dat parse error: {e}"),
+            }
+        }
+    }
+
+    if !wanted_ips.is_empty() {
+        let path = dir.join("geoip.dat");
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() <= MAX_DAT
+            && let Ok(dat) = std::fs::read(&path)
+        {
+            match ips(&dat, &wanted_ips) {
+                Ok(map) => {
+                    for (tag, list) in map {
+                        let cidrs = rv_core::geo::parse_cidrs(&list.join("\n"));
+                        geo.geoip.insert(tag, cidrs);
+                    }
+                }
+                Err(e) => tracing::warn!("geoip.dat parse error: {e}"),
+            }
+        }
+    }
+
+    geo
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rv_core::engine::{Engine, Options, RoutingMode, tunnel_dns};
-use rv_desktop::{owner, proxy, tun};
+use rv_desktop::{geodat, owner, proxy, tun};
 use rv_host::EngineHandler;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ struct RunConfig {
     tun: TunConfig,
     #[serde(default)]
     control: ControlConfig,
+    #[serde(default)]
+    geo_dir: String,
     active: String,
     profiles: HashMap<String, Value>,
     #[serde(default)]
@@ -152,7 +154,7 @@ fn build_options(options: &Value, use_tun: bool) -> Result<Options, String> {
     })
 }
 
-fn build_engine(profile_val: &Value, options: &Value, use_tun: bool) -> Result<Rc<Engine>, String> {
+fn build_engine(profile_val: &Value, options: &Value, use_tun: bool, geo_dir: &str) -> Result<Rc<Engine>, String> {
     let raw = serde_json::to_string(profile_val).map_err(|e| e.to_string())?;
     let profiles = rv_config::parse_subscription(&raw).map_err(|e| e.to_string())?;
     let mut profile = profiles.into_iter().next().ok_or_else(|| "profile JSON contained no valid outbound".to_string())?;
@@ -161,7 +163,11 @@ fn build_engine(profile_val: &Value, options: &Value, use_tun: bool) -> Result<R
         let search = tun::search_domains();
         let _ = tunnel_dns(&mut profile, &opts, &search);
     }
-    let geo = rv_core::geo::GeoData::default();
+    let geo = if !geo_dir.is_empty() {
+        geodat::load_dat_dir(std::path::Path::new(geo_dir), &opts.user_rules, &raw)
+    } else {
+        rv_core::geo::GeoData::default()
+    };
     let protect = use_tun.then(tun::protect);
     let engine = Rc::new(Engine::new(&profile, &geo, protect, &opts).map_err(|e| e.to_string())?);
     for w in &engine.warnings {
@@ -208,7 +214,8 @@ fn run_command(cfg_path: &str) -> Result<(), String> {
             .profiles
             .get(&cfg.active)
             .ok_or_else(|| format!("active profile `{}` not found", cfg.active))?;
-        let initial_engine = build_engine(active_val, &cfg.options, cfg.tun.enabled)?;
+        let geo_dir = Rc::new(cfg.geo_dir);
+        let initial_engine = build_engine(active_val, &cfg.options, cfg.tun.enabled, &geo_dir)?;
         let handler = Rc::new(EngineHandler::new(initial_engine.clone()));
 
         let mut tun_stop: Option<oneshot::Sender<()>> = None;
@@ -266,7 +273,8 @@ fn run_command(cfg_path: &str) -> Result<(), String> {
             let profs = profiles.clone();
             let opts = options.clone();
             let use_tun = cfg.tun.enabled;
-            tokio::task::spawn_local(serve_control(listener, secret, h, active, profs, opts, use_tun));
+            let gd = geo_dir.clone();
+            tokio::task::spawn_local(serve_control(listener, secret, h, active, profs, opts, use_tun, gd));
             tracing::info!("control API listening on {addr}");
         }
 
@@ -323,6 +331,7 @@ async fn serve_control(
     profiles: Rc<HashMap<String, Value>>,
     options: Rc<Value>,
     use_tun: bool,
+    geo_dir: Rc<String>,
 ) {
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
@@ -331,8 +340,9 @@ async fn serve_control(
         let active = active.clone();
         let profiles = profiles.clone();
         let options = options.clone();
+        let geo_dir = geo_dir.clone();
         tokio::task::spawn_local(async move {
-            let _ = handle_control_conn(stream, &secret, &handler, &active, &profiles, &options, use_tun).await;
+            let _ = handle_control_conn(stream, &secret, &handler, &active, &profiles, &options, use_tun, &geo_dir).await;
         });
     }
 }
@@ -345,6 +355,7 @@ async fn handle_control_conn(
     profiles: &HashMap<String, Value>,
     options: &Value,
     use_tun: bool,
+    geo_dir: &str,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
@@ -426,7 +437,7 @@ async fn handle_control_conn(
             let Some(prof) = profiles.get(target) else {
                 return write_json(&mut stream, "404 Not Found", &json!({ "message": "unknown proxy" })).await;
             };
-            match build_engine(prof, options, use_tun) {
+            match build_engine(prof, options, use_tun, geo_dir) {
                 Ok(new_engine) => {
                     if use_tun {
                         tun::direct(new_engine.direct_nets());

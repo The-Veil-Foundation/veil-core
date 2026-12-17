@@ -68,9 +68,53 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build x86_64
+        run: cargo build --release --target x86_64-unknown-linux-gnu -p rv-desktop --bin veil-core
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/veil-core dist/veil-core-linux-x86_64
+          chmod +x dist/veil-core-linux-x86_64
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build x86_64
+        run: cargo build --release --target x86_64-pc-windows-msvc -p rv-desktop --bin veil-core
+
+      - name: Stage artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/veil-core.exe dist/veil-core-windows-x86_64.exe
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [build-macos, build-android]
+    needs: [build-macos, build-android, build-linux, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -81,8 +125,13 @@ jobs:
 
       - name: Checksums
         run: |
-          chmod +x dist/veil-core-darwin-*
-          (cd dist && sha256sum veil-core-darwin-arm64 veil-core-darwin-x86_64 veil-core-android-jniLibs.zip > SHA256SUMS)
+          chmod +x dist/veil-core-darwin-* dist/veil-core-linux-*
+          (cd dist && sha256sum \
+            veil-core-darwin-arm64 \
+            veil-core-darwin-x86_64 \
+            veil-core-linux-x86_64 \
+            veil-core-windows-x86_64.exe \
+            veil-core-android-jniLibs.zip > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
 
@@ -94,5 +143,7 @@ jobs:
           files: |
             dist/veil-core-darwin-arm64
             dist/veil-core-darwin-x86_64
+            dist/veil-core-linux-x86_64
+            dist/veil-core-windows-x86_64.exe
             dist/veil-core-android-jniLibs.zip
             dist/SHA256SUMS

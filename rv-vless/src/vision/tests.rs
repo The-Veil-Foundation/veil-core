@@ -109,3 +109,135 @@ fn filter_detects_client_hello() {
     assert!(!s.is_tls12_or_above);
     assert_eq!(s.number_of_packet_to_filter, 7);
 }
+
+use crate::{Address, Command, Flow, VlessStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+impl DirectCapable for DuplexStream {
+    fn switch_read_to_direct(&mut self) -> Vec<u8> {
+        panic!("unexpected direct read")
+    }
+
+    fn switch_write_to_direct(&mut self) {
+        panic!("unexpected direct write")
+    }
+}
+
+fn request(flow: Flow) -> Request {
+    Request { id: [7; 16], flow, command: Command::Tcp, address: Address::Ipv4([192, 0, 2, 1]), port: 443 }
+}
+
+#[tokio::test]
+async fn response_header_split_and_coalesced_with_payload() {
+    for flow in [Flow::None, Flow::Vision] {
+        for capacity in [1, 2, 17, 256, 4096] {
+            let (mut peer, inner) = duplex(capacity);
+            let mut reader: Box<dyn AsyncRead + Unpin> = match flow {
+                Flow::None => Box::new(VlessStream::new(inner, &request(flow)).unwrap()),
+                Flow::Vision => Box::new(VisionStream::new(inner, &request(flow)).unwrap()),
+            };
+            let mut wire = vec![0, 255];
+            wire.extend([9; 255]);
+            let payload: Vec<u8> = (0..1000).map(|i| i as u8).collect();
+            wire.extend_from_slice(&payload);
+            let send = async move { peer.write_all(&wire).await.unwrap() };
+            let receive = async {
+                let mut out = Vec::new();
+                let mut small = [0; 7];
+                loop {
+                    let n = reader.read(&mut small).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&small[..n]);
+                }
+                assert_eq!(out, payload);
+            };
+            tokio::join!(send, receive);
+        }
+    }
+}
+
+#[tokio::test]
+async fn vision_after_padding_reads_into_caller_buffer() {
+    let (mut peer, inner) = duplex(1024);
+    let mut stream = VisionStream::new(inner, &request(Flow::Vision)).unwrap();
+    let mut wire = vec![0, 0];
+    wire.extend([7; 16]);
+    wire.extend([CMD_END, 0, 1, 0, 0, 42]);
+    peer.write_all(&wire).await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 42);
+    for i in 0..8 {
+        peer.write_all(&[i]).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), i);
+    }
+    assert!(!stream.read_direct && !stream.state.within_padding_buffers);
+    assert!(stream.rtmp.is_empty() && stream.rout.capacity() == 0);
+}
+
+#[tokio::test]
+async fn vision_unpadded_write_handles_backpressure() {
+    let (mut peer, inner) = duplex(73);
+    let mut stream = VisionStream::new(inner, &request(Flow::Vision)).unwrap();
+    stream.header = None;
+    stream.state.is_padding = false;
+    stream.state.number_of_packet_to_filter = 0;
+    let payload: Vec<u8> = (0..(4 * BUF_SIZE + 1)).map(|i| i as u8).collect();
+    let send = async {
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+    };
+    let mut out = Vec::new();
+    let (_, n) = tokio::join!(send, peer.read_to_end(&mut out));
+    assert_eq!(n.unwrap(), payload.len());
+    assert_eq!(out, payload);
+}
+
+#[tokio::test]
+async fn truncated_response_is_not_clean_eof() {
+    for flow in [Flow::None, Flow::Vision] {
+        let (mut peer, inner) = duplex(8);
+        peer.write_all(&[0, 2, 1]).await.unwrap();
+        drop(peer);
+        let result = match flow {
+            Flow::None => VlessStream::new(inner, &request(flow)).unwrap().read_u8().await,
+            Flow::Vision => VisionStream::new(inner, &request(flow)).unwrap().read_u8().await,
+        };
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(error.to_string().contains("no response header"));
+    }
+}
+
+impl DirectCapable for &mut DuplexStream {
+    fn switch_read_to_direct(&mut self) -> Vec<u8> {
+        vec![4, 5]
+    }
+
+    fn switch_write_to_direct(&mut self) {
+        panic!("downlink must not switch the uplink")
+    }
+}
+
+#[tokio::test]
+async fn vision_direct_drains_payload_and_tls_tail_before_reading_again() {
+    for capacity in [1, 2, 5, 21, 512] {
+        let (mut peer, mut inner) = duplex(capacity);
+        let mut stream = VisionStream::new(&mut inner, &request(Flow::Vision)).unwrap();
+        let mut wire = vec![0, 0];
+        wire.extend([7; 16]);
+        wire.extend([CMD_DIRECT, 0, 3, 0, 2, 1, 2, 3, 0, 0]);
+        let receive = async {
+            for expected in 1..=5 {
+                assert_eq!(stream.read_u8().await.unwrap(), expected);
+            }
+        };
+        let (written, ()) = tokio::join!(peer.write_all(&wire), receive);
+        written.unwrap();
+        assert!(stream.read_direct && !stream.write_direct);
+        peer.write_all(&[6]).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 6);
+        drop(peer);
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    }
+}

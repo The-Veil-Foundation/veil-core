@@ -5,7 +5,7 @@ use std::task::{Context, Poll, ready};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{Request, encode_request_header, parse_response_header};
+use crate::{Request, encode_request_header, response_payload};
 
 const BUF_SIZE: usize = 8192;
 
@@ -268,7 +268,7 @@ impl<S> VisionStream<S> {
             ends: Default::default(),
             flushing: false,
             write_direct: false,
-            resp: Some(Vec::with_capacity(8)),
+            resp: Some(Vec::new()),
             rtmp: vec![0u8; BUF_SIZE].into_boxed_slice(),
             rout: Vec::new(),
             rpos: 0,
@@ -286,37 +286,53 @@ impl<S> VisionStream<S> {
         self.read_direct && self.write_direct
     }
 
+    fn read_error(&self, e: io::Error) -> io::Error {
+        let s = &self.state;
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e} [vision pad={} filter={} xtls={} tls13={} cmd={} up_direct={}]",
+                s.within_padding_buffers,
+                s.number_of_packet_to_filter,
+                s.enable_xtls,
+                s.is_tls12_or_above,
+                s.current_command,
+                self.write_direct,
+            ),
+        )
+    }
+
     fn encode_write(&mut self, data: &[u8]) {
         self.wbuf.reserve(data.len() + 1024);
         let start = self.wbuf.len();
         let first = self.header.is_some();
-        let mut ends = Vec::new();
-        self.encode_blocks(data, &mut ends);
+        self.encode_blocks(data);
         if first {
-            ends = (start + BUF_SIZE..self.wbuf.len()).step_by(BUF_SIZE).chain([self.wbuf.len()]).collect();
+            self.ends.clear();
+            self.ends.extend((start + BUF_SIZE..self.wbuf.len()).step_by(BUF_SIZE));
+            self.ends.push_back(self.wbuf.len());
         }
-        self.ends.extend(ends);
     }
 
-    fn encode_blocks(&mut self, data: &[u8], ends: &mut Vec<usize>) {
+    fn encode_blocks(&mut self, data: &[u8]) {
         let out = &mut self.wbuf;
         if let Some(h) = self.header.take() {
             out.extend_from_slice(&h);
         }
-        let chunks: Vec<&[u8]> = data.chunks(BUF_SIZE).collect();
+        let chunks = data.chunks(BUF_SIZE);
         let s = &mut self.state;
         if s.number_of_packet_to_filter > 0 {
-            s.filter_tls(chunks.iter().copied());
+            s.filter_tls(chunks.clone());
         }
         if !s.is_padding {
-            for c in &chunks {
+            for c in chunks {
                 out.extend_from_slice(c);
-                ends.push(out.len());
+                self.ends.push_back(out.len());
             }
             return;
         }
         let complete = is_complete_record(data);
-        let chunks = reshape(chunks);
+        let chunks = reshape(chunks.collect());
         let mut long_padding = s.is_tls;
         let last = chunks.len() - 1;
         let mut i = 0;
@@ -331,7 +347,7 @@ impl<S> VisionStream<S> {
                     cmd = if s.enable_xtls { CMD_DIRECT } else { CMD_END };
                 }
                 padding(&self.rng, b, cmd, &mut self.write_once_uuid, true, out);
-                ends.push(out.len());
+                self.ends.push_back(out.len());
                 s.is_padding = false;
                 long_padding = false;
                 i += 1;
@@ -339,10 +355,10 @@ impl<S> VisionStream<S> {
             } else if !s.is_tls12_or_above && s.number_of_packet_to_filter <= 1 {
                 s.is_padding = false;
                 padding(&self.rng, b, CMD_END, &mut self.write_once_uuid, long_padding, out);
-                ends.push(out.len());
+                self.ends.push_back(out.len());
                 for rest in &chunks[i + 1..] {
                     out.extend_from_slice(rest);
-                    ends.push(out.len());
+                    self.ends.push_back(out.len());
                 }
                 return;
             }
@@ -351,7 +367,7 @@ impl<S> VisionStream<S> {
                 cmd = if s.enable_xtls { CMD_DIRECT } else { CMD_END };
             }
             padding(&self.rng, b, cmd, &mut self.write_once_uuid, long_padding, out);
-            ends.push(out.len());
+            self.ends.push_back(out.len());
             i += 1;
         }
     }
@@ -465,12 +481,14 @@ impl<S: AsyncRead + AsyncWrite + DirectCapable + Unpin> AsyncRead for VisionStre
                 }
                 return Poll::Ready(Ok(()));
             }
-            if this.read_direct {
+            let unframed = !this.state.within_padding_buffers && this.state.number_of_packet_to_filter <= 0;
+            if this.read_direct || unframed {
                 if !this.rtmp.is_empty() {
                     this.rtmp = Vec::new().into_boxed_slice();
                     this.rout = Vec::new();
                 }
-                return Pin::new(&mut this.inner).poll_read(cx, buf);
+                let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+                return if this.read_direct { result } else { result.map_err(|e| this.read_error(e)) };
             }
 
             if this.rtmp.is_empty() {
@@ -484,19 +502,7 @@ impl<S: AsyncRead + AsyncWrite + DirectCapable + Unpin> AsyncRead for VisionStre
                 return Poll::Pending;
             };
             if let Err(e) = r {
-                let s = &this.state;
-                return Poll::Ready(Err(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{e} [vision pad={} filter={} xtls={} tls13={} cmd={} up_direct={}]",
-                        s.within_padding_buffers,
-                        s.number_of_packet_to_filter,
-                        s.enable_xtls,
-                        s.is_tls12_or_above,
-                        s.current_command,
-                        this.write_direct,
-                    ),
-                )));
+                return Poll::Ready(Err(this.read_error(e)));
             }
             let n = rb.filled().len();
             if n == 0 {
@@ -506,44 +512,26 @@ impl<S: AsyncRead + AsyncWrite + DirectCapable + Unpin> AsyncRead for VisionStre
                     Ok(())
                 });
             }
-            let mut data = &this.rtmp[..n];
-
-            let mut hdr_rest = Vec::new();
-            if let Some(resp) = this.resp.as_mut() {
-                resp.extend_from_slice(data);
-                match parse_response_header(resp)? {
-                    None => continue,
-                    Some(h) => {
-                        hdr_rest = resp.split_off(h);
-                        this.resp = None;
-                        data = &[];
-                    }
-                }
-            }
-            let chunk: &[u8] = if hdr_rest.is_empty() { data } else { &hdr_rest };
+            let chunk = response_payload(&mut this.resp, &this.rtmp[..n])?;
             if chunk.is_empty() {
                 continue;
             }
 
             let s = &mut this.state;
             let start = this.rout.len();
-            if s.within_padding_buffers || s.number_of_packet_to_filter > 0 {
-                s.unpad(&this.uuid, chunk, &mut this.rout);
-                if s.remaining_command > 0
-                    || !s.head.is_empty()
-                    || s.remaining_content > 0
-                    || s.remaining_padding > 0
-                    || s.current_command == 0
-                {
-                    s.within_padding_buffers = true;
-                } else if s.current_command == 1 {
-                    s.within_padding_buffers = false;
-                } else if s.current_command == 2 {
-                    s.within_padding_buffers = false;
-                    s.downlink_reader_direct_copy = true;
-                }
-            } else {
-                this.rout.extend_from_slice(chunk);
+            s.unpad(&this.uuid, chunk, &mut this.rout);
+            if s.remaining_command > 0
+                || !s.head.is_empty()
+                || s.remaining_content > 0
+                || s.remaining_padding > 0
+                || s.current_command == 0
+            {
+                s.within_padding_buffers = true;
+            } else if s.current_command == 1 {
+                s.within_padding_buffers = false;
+            } else if s.current_command == 2 {
+                s.within_padding_buffers = false;
+                s.downlink_reader_direct_copy = true;
             }
             if s.number_of_packet_to_filter > 0 && this.rout.len() > start {
                 s.filter_tls([&this.rout[start..]]);

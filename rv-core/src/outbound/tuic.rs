@@ -220,6 +220,7 @@ impl Client {
         let _cleanup = Cleanup { conn: conn.clone(), assoc_id };
 
         self.send_udp(&conn, assoc_id, first.0, &first.1).await?;
+        rv_stats::add(rv_stats::Slot::VpnUp, first.1.len() as u64);
 
         loop {
             tokio::select! {
@@ -229,6 +230,7 @@ impl Client {
                             tracing::debug!("tuic udp send: {e}");
                             return Err(e);
                         }
+                        rv_stats::add(rv_stats::Slot::VpnUp, payload.len() as u64);
                     }
                     None => return Ok(()),
                 },

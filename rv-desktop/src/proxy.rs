@@ -176,11 +176,15 @@ impl AsyncWrite for Prefixed {
 }
 
 #[cfg(test)]
+pub(crate) static PIPE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn http_proxy_uses_client_source_port_for_routing() {
+        let _pipe = PIPE_LOCK.lock().await;
         use tokio::net::TcpListener;
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

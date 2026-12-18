@@ -104,11 +104,19 @@ const UDP_FAILED_MAX: usize = 1024;
 
 #[derive(Default)]
 struct UdpSessions {
+    generation: u64,
+    cancel: std::sync::Arc<tokio::sync::Notify>,
     live: HashMap<UdpKey, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     failed: HashMap<UdpKey, Instant>,
 }
 
 impl UdpSessions {
+    fn reset(&mut self) {
+        self.cancel.notify_waiters();
+        self.live.clear();
+        self.failed.clear();
+    }
+
     fn ended(&mut self, key: UdpKey, failed: bool) {
         if !self.live.get(&key).is_some_and(|tx| tx.is_closed()) {
             return;
@@ -746,6 +754,8 @@ async fn run_inner(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let dns = dns::Client::new(handler.clone(), cfg.network.clone(), tun.packets.clone());
     let mut nat = Nat::new();
+    let mut network = cfg.network;
+    let mut net_alive = true;
     let mut udp = UdpSessions::default();
     let mut retry4: Option<ListenerRetry> = None;
     let mut retry6: Option<ListenerRetry> = None;
@@ -768,6 +778,13 @@ async fn run_inner(
         tokio::select! {
             biased;
             _ = &mut stop => return Ok(()),
+            changed = network.changed(), if net_alive => {
+                if changed.is_ok() {
+                    udp.reset();
+                } else {
+                    net_alive = false;
+                }
+            },
             r = tun.flush() => r?,
             _ = &mut sleep, if armed.is_some() => {
                 armed = None;
@@ -1088,10 +1105,9 @@ fn udp_packet(
     tun: &Rc<Tun>,
 ) -> bool {
     let generation = handler.generation();
-    if generation != UDP_GEN.get() {
-        UDP_GEN.set(generation);
-        udp.live.clear();
-        udp.failed.clear();
+    if generation != udp.generation {
+        udp.generation = generation;
+        udp.reset();
     }
     if let Some(tx) = udp.live.get(&key) {
         rv_stats::add(rv_stats::Slot::Up, data.len() as u64);
@@ -1126,19 +1142,20 @@ fn udp_packet(
     udp.live.insert(key, tx);
     let reply = UdpReply { app: key.0, tun: tun.clone() };
     let fut = handler.udp(rx, reply);
+    let cancelled = udp.cancel.clone().notified_owned();
     let ev = ev.clone();
     tokio::task::spawn_local(async move {
         let _active = rv_stats::Active::new(rv_stats::Slot::UdpActive);
         let born = Instant::now();
-        fut.await;
+        tokio::select! {
+            biased;
+            _ = cancelled => return,
+            _ = fut => {}
+        }
         let failed = born.elapsed() < UDP_FAIL_FAST;
         let _ = ev.send(if failed { Event::UdpFailed(key) } else { Event::UdpClosed(key) });
     });
     true
-}
-
-thread_local! {
-    static UDP_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 fn tcp_packet(pkt: &mut [u8], p: &Parsed, local: IpAddr, peer: IpAddr, lport: u16, nat: &mut Nat, tun: &Tun) -> io::Result<()> {
@@ -1498,7 +1515,60 @@ mod tests {
         }
     }
 
-    struct LiveUdp;
+    async fn switch_udp_network(fail: bool) {
+        use std::os::unix::net::UnixDatagram;
+
+        let (tun, app) = UnixDatagram::pair().unwrap();
+        let app = OwnedFd::from(app);
+        let (net, network) = watch::channel(0);
+        let cfg = Config {
+            fd: tun.into_raw_fd(),
+            mtu: 1500,
+            v4: Some(("172.19.0.1".parse().unwrap(), "172.19.0.2".parse().unwrap())),
+            v6: None,
+            network,
+            stack: Stack::User,
+        };
+        let (started, mut sessions) = mpsc::unbounded_channel();
+        let handler = Rc::new(LiveUdp { started: Some(started), fail });
+        let (stop, rx) = oneshot::channel();
+        let task = tokio::task::spawn_local(run(cfg, handler, rx, |r| r.unwrap()));
+        let mut pkt = Vec::new();
+        packet::build_udp("172.19.0.1:5000".parse().unwrap(), "192.0.2.1:443".parse().unwrap(), b"x", &mut pkt);
+        Tun::write_fd(&app, &pkt).unwrap();
+        let mut first = sessions.recv().await.unwrap();
+        if fail {
+            assert!((&mut first).await.is_err());
+        } else {
+            assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        }
+        net.send(1).unwrap();
+        if !fail {
+            tokio::time::timeout(Duration::from_millis(500), first).await
+                .expect("pending setup must stop without another packet").unwrap_err();
+        }
+        Tun::write_fd(&app, &pkt).unwrap();
+        let _second = tokio::time::timeout(Duration::from_millis(500), sessions.recv()).await
+            .expect("same flow must start immediately on the new network").unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_change_cancels_pending_udp() {
+        tokio::time::timeout(Duration::from_secs(1), tokio::task::LocalSet::new().run_until(switch_udp_network(false))).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_change_clears_udp_backoff() {
+        tokio::time::timeout(Duration::from_secs(1), tokio::task::LocalSet::new().run_until(switch_udp_network(true))).await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct LiveUdp {
+        started: Option<mpsc::UnboundedSender<oneshot::Receiver<()>>>,
+        fail: bool,
+    }
 
     impl Handler for LiveUdp {
         fn tcp(&self, _: TcpConn, _: SocketAddr, _: SocketAddr) -> LocalBoxFuture<()> {
@@ -1520,6 +1590,17 @@ mod tests {
             Some(0)
         }
         fn udp(&self, mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: UdpReply) -> LocalBoxFuture<()> {
+            if let Some(started) = &self.started {
+                let (guard, done) = oneshot::channel();
+                started.send(done).unwrap();
+                let fail = self.fail;
+                return Box::pin(async move {
+                    let _keep = (guard, rx);
+                    if !fail {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
             Box::pin(async move { while rx.recv().await.is_some() {} })
         }
     }
@@ -1530,7 +1611,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (tun, _r) = pipe_tun();
-                let handler: Rc<dyn Handler> = Rc::new(LiveUdp);
+                let handler: Rc<dyn Handler> = Rc::new(LiveUdp::default());
                 let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
                 let mut udp = UdpSessions::default();
                 let dst = "1.1.1.1:443".parse().unwrap();
@@ -1603,7 +1684,15 @@ mod tests {
         let mut retry = None;
         listener_backoff(&mut retry, Duration::from_millis(50), io::Error::from_raw_os_error(libc::EMFILE)).unwrap();
         let now = tokio::time::Instant::now();
-        tokio::select! { biased; _ = accept(&a, &retry) => panic!("accept bypassed backoff"), r = accept(&b, &None) => { r.unwrap(); } }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::select! {
+                biased;
+                _ = accept(&a, &retry) => panic!("accept bypassed backoff"),
+                r = accept(&b, &None) => { r.unwrap(); break; }
+                _ = tokio::task::yield_now() => assert!(Instant::now() < deadline, "second listener stalled"),
+            }
+        }
         assert_eq!(tokio::time::Instant::now(), now);
         let q = Packets::default();
         q.push(vec![4, 5]);
@@ -1642,8 +1731,16 @@ mod tests {
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut l = Some(TcpListener::bind((local, 0)).await.unwrap());
         let mut port = l.as_ref().unwrap().local_addr().unwrap().port();
-        unsafe { libc::shutdown(l.as_ref().unwrap().as_raw_fd(), libc::SHUT_RDWR) };
-        let e = accept(&l, &None).await.unwrap_err();
+        #[cfg(not(target_vendor = "apple"))]
+        let e = {
+            unsafe { libc::shutdown(l.as_ref().unwrap().as_raw_fd(), libc::SHUT_RDWR) };
+            accept(&l, &None).await.unwrap_err()
+        };
+        #[cfg(target_vendor = "apple")]
+        let e = {
+            drop(l.take());
+            io::Error::from_raw_os_error(libc::EBADF)
+        };
         assert!(listener_dead(&e), "{e}");
 
         let mut retry = None;
@@ -1698,9 +1795,11 @@ mod tests {
                 let mut nat = Nat::new();
                 for (dst, want_dns) in [("192.168.77.1:53", true), ("192.168.77.1:443", false)] {
                     let key = FlowKey { src: "10.0.0.2:40000".parse().unwrap(), dst: dst.parse().unwrap() };
-                    let port = nat.alloc(key).unwrap();
                     let sock = tokio::net::TcpSocket::new_v4().unwrap();
-                    sock.bind((local, port).into()).unwrap();
+                    sock.bind((local, 0).into()).unwrap();
+                    let port = sock.local_addr().unwrap().port();
+                    nat.next = port;
+                    assert_eq!(nat.alloc(key), Some(port));
                     let (client, accepted) = tokio::join!(sock.connect(addr), listener.accept());
                     let mut client = client.unwrap();
                     spawn_conn(accepted.unwrap(), Some(local), &mut nat, &handler, &dns, &ev_tx);

@@ -30,6 +30,11 @@ pub enum Slot {
     ProxyOk = 18,
     ProxyFail = 19,
     KeepAlive = 20,
+    VpnUp = 21,
+    VpnDown = 22,
+    DirectUp = 23,
+    DirectDown = 24,
+    RouteGeneration = 25,
 }
 
 const SLOTS: usize = 32;
@@ -93,11 +98,16 @@ pub fn reset(started_ms: u64) {
         Slot::ProxyConns,
         Slot::ProxyOk,
         Slot::ProxyFail,
+        Slot::VpnUp,
+        Slot::VpnDown,
+        Slot::DirectUp,
+        Slot::DirectDown,
     ] {
         slot(s).store(0, Relaxed);
     }
     slot(Slot::Started).store(started_ms, Relaxed);
     add(Slot::Generation, 1);
+    slot(Slot::RouteGeneration).store(get(Slot::Generation), Relaxed);
 }
 
 pub struct Active(Slot);
@@ -157,6 +167,24 @@ pub fn on_keepalive(hook: Option<Hook>) {
     *KEEPALIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
+static KEEPALIVE_OWNER: AtomicU64 = AtomicU64::new(0);
+
+pub fn own_keepalive(hook: Hook) -> u64 {
+    let owner = KEEPALIVE_OWNER.fetch_add(1, Relaxed) + 1;
+    *KEEPALIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook.clone());
+    if KEEPALIVE_LIVE.load(Relaxed) > 0 {
+        hook(true);
+    }
+    owner
+}
+
+pub fn release_keepalive(owner: u64) {
+    let mut g = KEEPALIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if KEEPALIVE_OWNER.load(Relaxed) == owner {
+        *g = None;
+    }
+}
+
 #[cfg(windows)]
 pub fn map(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "shared-file counters are not used by the Windows desktop core"))
@@ -172,6 +200,10 @@ mod tests {
         map(&path).unwrap();
         reset(1234);
         add(Slot::Up, 10);
+        add(Slot::VpnUp, 1);
+        add(Slot::VpnDown, 2);
+        add(Slot::DirectUp, 3);
+        add(Slot::DirectDown, 4);
         add(Slot::Down, 7);
         add(Slot::TunDropped, 2);
         {
@@ -183,6 +215,8 @@ mod tests {
         let at = |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
         assert_eq!(bytes.len(), SIZE);
         assert_eq!(at(0), MAGIC);
+        assert_eq!([at(21), at(22), at(23), at(24)], [1, 2, 3, 4]);
+        assert_eq!(at(25), at(1));
         assert_eq!(at(Slot::Started as usize), 1234);
         assert_eq!(at(Slot::Up as usize), 10);
         assert_eq!(at(Slot::Down as usize), 7);
@@ -191,6 +225,10 @@ mod tests {
 
         let a = Active::new(Slot::UdpActive);
         reset(1);
+        assert_eq!(get(Slot::RouteGeneration), at(1) + 1);
+        for slot in [Slot::VpnUp, Slot::VpnDown, Slot::DirectUp, Slot::DirectDown] {
+            assert_eq!(get(slot), 0);
+        }
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let s2 = seen.clone();
         on_keepalive(Some(std::sync::Arc::new(move |on| s2.lock().unwrap().push(on))));

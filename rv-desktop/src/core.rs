@@ -13,7 +13,7 @@ use crate::{emit, owner, proxy, tun};
 pub enum Cmd {
     Start { text: String, profile: String, options: Value, tun: bool, port: u16, kill_switch: bool, mtu: usize },
     Stop,
-    Ping { generation: u64, text: String, names: Vec<String>, mode: i32, parallel: usize, timeout_ms: u64, url: String, tune: Value },
+    Ping { ticket: u64, generation: u64, text: String, names: Vec<String>, mode: i32, parallel: usize, timeout_ms: u64, url: String, tune: Value },
     Probe { text: String, profile: String, options: Value, req: Value },
     Countries { text: String, names: Vec<String>, parallel: usize, timeout_ms: u64, tune: Value, req: Value },
     Direct { url: String, timeout_ms: u64, req: Value },
@@ -29,7 +29,7 @@ fn stats_interval() -> tokio::time::Interval {
 }
 
 pub static SPEED_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static PING_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static PING_CANCEL: rv_core::ping::Cancellation = rv_core::ping::Cancellation::new();
 
 pub fn speedtest(text: String, profile: String, options: Value) {
     SPEED_CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -62,12 +62,19 @@ struct Session {
     handler: Option<Rc<EngineHandler>>,
     engine: Option<Rc<Engine>>,
     network: Option<tokio::sync::watch::Sender<u64>>,
+    system_dns: rv_core::engine::SystemDns,
     mtu: usize,
     kill_switch: bool,
     ipv4_only: bool,
 }
 
 impl Session {
+    fn refresh_dns(&self, dns: Vec<SocketAddr>) {
+        if let Ok(mut guard) = self.system_dns.lock() {
+            *guard = dns;
+        }
+    }
+
     fn network_changed(&self) {
         tracing::info!(target: "rv::core", "network changed: pools reset");
         match (&self.handler, &self.engine) {
@@ -75,6 +82,7 @@ impl Session {
             (None, Some(e)) => e.reset_pools(),
             (None, None) => {}
         }
+        rv_core::pipe::cut_on_network_change();
         if let Some(n) = &self.network {
             n.send_modify(|n| *n += 1);
         }
@@ -131,15 +139,21 @@ pub fn spawn() -> mpsc::UnboundedSender<Cmd> {
                         c = rx.recv() => match c { Some(c) => c, None => break },
                         _ = tick.tick(), if stats && running.is_some() => {
                             use rv_stats::{Slot, get};
-                            emit(json!({ "ev": "stats", "up": get(Slot::Up), "down": get(Slot::Down), "tcp": get(Slot::TcpActive) }));
+                            emit(json!({
+                                "ev": "stats", "up": get(Slot::Up), "down": get(Slot::Down), "tcp": get(Slot::TcpActive),
+                                "vpnUp": get(Slot::VpnUp), "vpnDown": get(Slot::VpnDown),
+                                "directUp": get(Slot::DirectUp), "directDown": get(Slot::DirectDown),
+                            }));
                             continue;
                         }
                     };
                     match cmd {
                         Cmd::Stats(on) => stats = on,
                         Cmd::Network => {
+                            clear_network_dns_cache();
                             rv_net::forget_lookups();
                             if let Some(s) = &running {
+                                s.refresh_dns(system_dns());
                                 s.network_changed();
                             }
                         }
@@ -159,7 +173,8 @@ pub fn spawn() -> mpsc::UnboundedSender<Cmd> {
                                     && s.ipv4_only == options.get("ipv4Only").and_then(Value::as_bool).unwrap_or(false)
                             }) && let Some(h) = s.handler.clone()
                             {
-                                match engine(&text, &profile, &options, true) {
+                                s.refresh_dns(system_dns());
+                                match engine(&text, &profile, &options, true, s.system_dns.clone()) {
                                     Ok(e) => {
                                         let nets = direct_nets(&e);
                                         let capture = e.tunnel_nets();
@@ -200,9 +215,16 @@ pub fn spawn() -> mpsc::UnboundedSender<Cmd> {
                             let blocked = block_after_failure();
                             fail("health", rv_core::lang::t("Сервер перестал отвечать", "Server stopped responding"), blocked, false);
                         }
-                        Cmd::Ping { generation, text, names, mode, parallel, timeout_ms, url, tune } => {
+                        Cmd::Ping { ticket, generation, text, names, mode, parallel, timeout_ms, url, tune } => {
                             let protect = tun::capable().then(tun::protect);
-                            tokio::task::spawn_local(ping(generation, text, names, mode, parallel, timeout_ms, url, tune, protect));
+                            tokio::task::spawn_local(async move {
+                                tokio::select! {
+                                    biased;
+                                    () = PING_CANCEL.cancelled(ticket) => {}
+                                    () = ping(generation, text, names, mode, parallel, timeout_ms, url, tune, protect) => {}
+                                }
+                                emit(json!({ "ev": "pingDone", "generation": generation }));
+                            });
                         }
                         Cmd::Countries { text, names, parallel, timeout_ms, tune, req } => {
                             let protect = tun::capable().then(tun::protect);
@@ -243,9 +265,14 @@ pub fn spawn() -> mpsc::UnboundedSender<Cmd> {
     tx
 }
 
+static NETWORK_DNS_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<std::net::IpAddr>)>> = std::sync::Mutex::new(None);
+
+fn clear_network_dns_cache() {
+    *NETWORK_DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn network_dns() -> Vec<std::net::IpAddr> {
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<std::net::IpAddr>)>> = std::sync::Mutex::new(None);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = NETWORK_DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, ips)) = c.as_ref()
         && at.elapsed() < Duration::from_secs(5)
     {
@@ -299,14 +326,14 @@ async fn check(config: &str, profile: &str, options: &Value, protect: Option<rv_
     Err(why)
 }
 
-fn connection_options(options: &Value, use_tun: bool) -> Result<Options, String> {
+fn connection_options(options: &Value, use_tun: bool, system_dns: rv_core::engine::SystemDns) -> Result<Options, String> {
     let debug = options.get("debugLog").and_then(Value::as_bool).unwrap_or(false);
     let user_rules = rv_core::procroute::wrap(text(options, "userRules"), text(options, "processes"), text(options, "processesMode"))?;
     let user_rules = rv_core::portroute::wrap(&user_rules, text(options, "directPorts"))?;
     Ok(Options {
         user_rules,
         routing: RoutingMode::from_name(text(options, "routingMode")).unwrap_or_default(),
-        system_dns: std::sync::Arc::new(std::sync::Mutex::new(system_dns())),
+        system_dns,
         fake_dns: !use_tun || options.get("fakeDns").and_then(Value::as_bool).unwrap_or(false),
         ipv4_only: options.get("ipv4Only").and_then(Value::as_bool).unwrap_or(false),
         owner: Some(owner::owner()),
@@ -327,7 +354,7 @@ pub fn routing(config: &str, profile: &str, options: &Value, use_tun: bool) -> R
     let profiles = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
     let mut p = rv_config::find_profile(&profiles, profile).ok_or_else(|| "no such profile".to_string())?;
     rv_core::tune::Tune::from_json(options)?.apply(&mut p)?;
-    let opts = connection_options(options, use_tun)?;
+    let opts = connection_options(options, use_tun, std::sync::Arc::new(std::sync::Mutex::new(system_dns())))?;
     if use_tun {
         #[cfg(unix)]
         let search = tun::search_domains();
@@ -339,10 +366,16 @@ pub fn routing(config: &str, profile: &str, options: &Value, use_tun: bool) -> R
     Engine::inspect(&p, &geo, &opts).map_err(|e| e.to_string())
 }
 
-fn engine(config: &str, profile: &str, options: &Value, use_tun: bool) -> Result<Rc<Engine>, String> {
+fn engine(
+    config: &str,
+    profile: &str,
+    options: &Value,
+    use_tun: bool,
+    sys_dns: rv_core::engine::SystemDns,
+) -> Result<Rc<Engine>, String> {
     let mut p = prepared(config, profile, options)?;
     let geo = rv_core::geo::load_dir(&crate::store::geo_dir());
-    let opts = connection_options(options, use_tun)?;
+    let opts = connection_options(options, use_tun, sys_dns)?;
     if use_tun {
         #[cfg(unix)]
         let search = tun::search_domains();
@@ -374,7 +407,8 @@ async fn start(
     kill_switch: bool,
     mtu: usize,
 ) -> Result<Session, String> {
-    let engine = engine(config, profile, options, use_tun)?;
+    let sys_dns = std::sync::Arc::new(std::sync::Mutex::new(system_dns()));
+    let engine = engine(config, profile, options, use_tun, sys_dns.clone())?;
     let ipv4_only = options.get("ipv4Only").and_then(Value::as_bool).unwrap_or(false);
     rv_stats::reset(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
     if use_tun {
@@ -402,6 +436,7 @@ async fn start(
             handler: Some(handler),
             engine: None,
             network: Some(net_tx),
+            system_dns: sys_dns,
             mtu,
             kill_switch,
             ipv4_only,
@@ -412,7 +447,7 @@ async fn start(
         if e.kind() == std::io::ErrorKind::AddrInUse { busy } else { format!("{busy}: {e}") }
     })?;
     let task = tokio::task::spawn_local(serve(engine.clone(), listener));
-    Ok(Session { task, stop: None, tun: false, handler: None, engine: Some(engine), network: None, mtu, kill_switch, ipv4_only })
+    Ok(Session { task, stop: None, tun: false, handler: None, engine: Some(engine), network: None, system_dns: sys_dns, mtu, kill_switch, ipv4_only })
 }
 
 const DIRECT_NETS_MAX: usize = 64;
@@ -477,29 +512,15 @@ async fn ping(
     protect: Option<rv_net::Protect>,
 ) {
     let Ok(all) = rv_config::parse_subscription_dial(&text) else {
-        emit(json!({ "ev": "pingDone", "generation": generation }));
         return;
     };
     server_dns(&tune);
     let tune = rv_core::tune::Tune::from_json(&tune).unwrap_or_default();
-    let (mut profiles, mut order) = (Vec::new(), Vec::new());
-    for name in names {
-        let Some(mut p) = rv_config::find_profile(&all, &name) else { continue };
-        match tune.apply(&mut p) {
-            Ok(()) => {
-                profiles.push(p);
-                order.push(name);
-            }
-            Err(e) => emit(json!({ "ev": "ping", "generation": generation, "name": name, "error": e })),
-        }
+    let rv_core::ping::Batch { names: order, profiles, broken } = rv_core::ping::prepare(all, names, &tune);
+    for (name, error) in broken {
+        emit(json!({ "ev": "ping", "generation": generation, "name": name, "error": error }));
     }
-    PING_CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
-    let opts = rv_core::ping::Opts {
-        parallel,
-        timeout: Duration::from_millis(if timeout_ms > 0 { timeout_ms } else { 5000 }),
-        url: rv_core::ping::ProbeUrl::parse(&url).unwrap_or_default(),
-        cancel: Some(&PING_CANCEL),
-    };
+    let opts = rv_core::ping::Opts::for_batch(parallel, timeout_ms, &url);
     rv_core::ping::ping_stream(profiles, rv_core::ping::Mode::from_code(mode), protect, opts, |i, r| {
         emit(match r {
             Ok(ms) => json!({ "ev": "ping", "generation": generation, "name": order[i], "ms": ms }),
@@ -507,7 +528,6 @@ async fn ping(
         });
     })
     .await;
-    emit(json!({ "ev": "pingDone", "generation": generation }));
 }
 
 async fn countries(
@@ -652,5 +672,53 @@ mod tests {
         p.dns = Some(json!({ "hosts": { "a.test": "192.0.2.7" } }));
         assert!(rv_core::engine::tunnel_dns(&mut p, &opts(RoutingMode::Global), &[]));
         assert_eq!(p.dns.as_ref().unwrap()["hosts"]["a.test"], "192.0.2.7");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn network_refresh_updates_system_dns_and_cuts_live_pipes() {
+        let _pipe = crate::proxy::PIPE_LOCK.lock().await;
+        let old_dns: std::net::SocketAddr = "192.0.2.10:53".parse().unwrap();
+        let new_dns: std::net::SocketAddr = "192.0.2.20:53".parse().unwrap();
+        let sys_dns = std::sync::Arc::new(std::sync::Mutex::new(vec![old_dns]));
+        let o = Options { routing: RoutingMode::Smart, system_dns: sys_dns.clone(), ..Options::default() };
+        let mut p = profile();
+        rv_core::engine::tunnel_dns(&mut p, &o, &[]);
+        let e = std::rc::Rc::new(Engine::new(&p, &Default::default(), None, &o).unwrap());
+        assert_eq!(hops(&e, "nas.lan")[0], DnsHop::Direct(old_dns));
+
+        *super::NETWORK_DNS_CACHE.lock().unwrap() = Some((std::time::Instant::now(), vec![old_dns.ip()]));
+        super::clear_network_dns_cache();
+        assert!(super::NETWORK_DNS_CACHE.lock().unwrap().is_none());
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (net_tx, net_rx) = tokio::sync::watch::channel(0u64);
+                let (mut local_a, _local_b) = tokio::io::duplex(64);
+                let (mut remote_a, _remote_b) = tokio::io::duplex(64);
+                let relay = tokio::task::spawn_local(async move { rv_core::pipe::copy(&mut local_a, &mut remote_a, Duration::from_secs(60)).await });
+                tokio::task::yield_now().await;
+
+                let session = super::Session {
+                    task: tokio::task::spawn_local(async {}),
+                    stop: None,
+                    tun: true,
+                    handler: None,
+                    engine: Some(e.clone()),
+                    network: Some(net_tx),
+                    system_dns: sys_dns,
+                    mtu: 1500,
+                    kill_switch: false,
+                    ipv4_only: false,
+                };
+                session.refresh_dns(vec![new_dns]);
+                assert_eq!(hops(&e, "nas.lan")[0], DnsHop::Direct(new_dns));
+
+                session.network_changed();
+                assert_eq!(*net_rx.borrow(), 1);
+                let relayed = tokio::time::timeout(Duration::from_secs(2), relay).await.unwrap().unwrap();
+                assert!(relayed.cut);
+            })
+            .await;
     }
 }

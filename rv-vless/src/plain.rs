@@ -4,7 +4,7 @@ use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{Request, encode_request_header, parse_response_header};
+use crate::{Request, encode_request_header, response_payload};
 
 pub struct VlessStream<S> {
     inner: S,
@@ -20,7 +20,7 @@ impl<S> VlessStream<S> {
     pub fn new(inner: S, req: &Request) -> io::Result<Self> {
         let mut wbuf = Vec::with_capacity(64);
         encode_request_header(req, &mut wbuf)?;
-        Ok(Self { inner, wbuf, wpos: 0, header_sent: false, resp: Some(Vec::with_capacity(8)), rbuf: Vec::new(), rpos: 0 })
+        Ok(Self { inner, wbuf, wpos: 0, header_sent: false, resp: Some(Vec::new()), rbuf: Vec::new(), rpos: 0 })
     }
     pub fn get_ref(&self) -> &S {
         &self.inner
@@ -60,7 +60,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessStream<S> {
             }
             return Poll::Ready(Ok(()));
         }
-        if let Some(resp) = this.resp.as_mut() {
+        if this.resp.is_some() {
             let mut tmp = [0u8; 512];
             loop {
                 let mut rb = ReadBuf::new(&mut tmp);
@@ -68,19 +68,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessStream<S> {
                 if rb.filled().is_empty() {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "vless: no response header")));
                 }
-                resp.extend_from_slice(rb.filled());
-                if let Some(n) = parse_response_header(resp)? {
-                    let rest = resp.split_off(n);
-                    this.resp = None;
+                let rest = response_payload(&mut this.resp, rb.filled())?;
+                if !rest.is_empty() {
                     let k = rest.len().min(buf.remaining());
                     buf.put_slice(&rest[..k]);
-                    if k < rest.len() {
-                        this.rbuf = rest;
-                        this.rpos = k;
-                    }
-                    if k > 0 {
-                        return Poll::Ready(Ok(()));
-                    }
+                    this.rbuf.extend_from_slice(&rest[k..]);
+                    return Poll::Ready(Ok(()));
+                }
+                if this.resp.is_none() {
                     break;
                 }
             }

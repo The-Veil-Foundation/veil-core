@@ -72,7 +72,6 @@ struct Conn {
     active: Cell<usize>,
     idle_since: Cell<Option<tokio::time::Instant>>,
     idle_timer: Cell<bool>,
-    _awake: Option<rv_stats::KeepAlive>,
 }
 
 impl Drop for Conn {
@@ -253,7 +252,7 @@ impl Client {
         );
         let l = Lease::new(&c, self.me.clone());
         *self.conn.borrow_mut() = Some(c.clone());
-        spawn_readers(&c);
+        spawn_readers(&c, self.quic.keep_alive_period > 0);
         Ok((c, l))
     }
 
@@ -328,7 +327,6 @@ impl Client {
             active: Cell::new(0),
             idle_since: Cell::new(None),
             idle_timer: Cell::new(false),
-            _awake: (q.keep_alive_period > 0).then(rv_stats::KeepAlive::new),
         })
     }
 
@@ -372,12 +370,19 @@ impl Client {
             }
         }
         let _unregister = Unregister(&conn, id);
-        let send = |dst: SocketAddr, data: &[u8]| {
+        let mut destination = proto::UdpDestination::default();
+        let mut send = |dst: SocketAddr, data: &[u8]| {
             let max = conn.quic.max_datagram_size().unwrap_or(1200);
-            for d in proto::udp_datagrams(id, &dst.to_string(), data, max) {
+            let packets = proto::udp_datagrams(id, destination.format(dst), data, max);
+            let mut sent = packets.len() != 0;
+            for d in packets {
                 if let Err(e) = conn.quic.send_datagram(Bytes::from(d)) {
                     tracing::debug!("hysteria udp send: {e}");
+                    sent = false;
                 }
+            }
+            if sent {
+                rv_stats::add(rv_stats::Slot::VpnUp, data.len() as u64);
             }
         };
         send(first_dst, &first);
@@ -419,7 +424,7 @@ impl Client {
     }
 }
 
-fn spawn_readers(c: &Rc<Conn>) {
+fn spawn_readers(c: &Rc<Conn>, keepalive: bool) {
     let quic = c.quic.clone();
     let conn = Rc::downgrade(c);
     tokio::task::spawn_local(async move {
@@ -435,7 +440,9 @@ fn spawn_readers(c: &Rc<Conn>) {
         }
     });
     let quic = c.quic.clone();
+    let awake = keepalive.then(rv_stats::KeepAlive::new);
     tokio::task::spawn_local(async move {
+        let _awake = awake;
         let mut held = Vec::new();
         while let Ok(s) = quic.accept_uni().await {
             held.push(s);
@@ -678,11 +685,47 @@ mod pool_tests {
                 active: Cell::new(0),
                 idle_since: Cell::new(None),
                 idle_timer: Cell::new(false),
-                _awake: None,
             }
         };
         let (c, s) = tokio::join!(dial, async { server.accept().await.unwrap().await.unwrap() });
         (Rc::new(c), s)
+    }
+
+    #[tokio::test]
+    async fn udp_send_preserves_destination_and_fragmented_payload() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (server, peer) = server();
+                let q = QuicParams::default();
+                let (c, remote) = connected(&server, peer, &q).await;
+                let client = client(peer, q);
+                *client.conn.borrow_mut() = Some(c);
+                let (tx, mut rx) = mpsc::channel(1);
+                let first = ("192.0.2.1:53".parse().unwrap(), vec![0; 64]);
+                let session = client.udp_session(first, &mut rx, &|_, _| {});
+                let check = async {
+                    let mut defrag = proto::Defragger::default();
+                    for (i, addr) in ["192.0.2.1:53", "192.0.2.1:53", "192.0.2.1:443", "[2001:db8::1]:443"].into_iter().enumerate() {
+                        let data = vec![i as u8; if i == 3 { 4096 } else { 64 }];
+                        if i != 0 {
+                            tx.send((addr.parse().unwrap(), data.clone())).await.unwrap();
+                        }
+                        loop {
+                            let wire = remote.read_datagram().await.unwrap();
+                            let msg = proto::parse_udp(&wire).unwrap();
+                            assert_eq!(msg.addr, addr);
+                            if let Some(payload) = defrag.feed(&msg) {
+                                assert_eq!(payload, data);
+                                break;
+                            }
+                        }
+                    }
+                    drop(tx);
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(session, check) }).await.unwrap();
+                result.unwrap();
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -695,7 +738,7 @@ mod pool_tests {
                 let (c, remote) = connected(&server, peer, &q).await;
                 let client = client(peer, q);
                 *client.conn.borrow_mut() = Some(c.clone());
-                spawn_readers(&c);
+                spawn_readers(&c, false);
                 let got = Rc::new(Cell::new(0));
                 let (tx, mut rx) = mpsc::channel(8);
                 let seen = got.clone();

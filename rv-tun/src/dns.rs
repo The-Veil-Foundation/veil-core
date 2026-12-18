@@ -88,10 +88,22 @@ impl Cache {
             return true;
         }
         let now = tokio::time::Instant::now();
-        if self.map.len() >= CACHE_MAX {
+        if self.map.len() >= CACHE_MAX && !self.map.contains_key(&key) {
             self.map.retain(|_, (_, _, until)| *until > now);
             if self.map.len() >= CACHE_MAX {
-                self.map.clear();
+                let mut ends: Vec<tokio::time::Instant> = self.map.values().map(|(_, _, until)| *until).collect();
+                let cut = ends.len() / 8;
+                ends.select_nth_unstable(cut);
+                let edge = ends[cut];
+                let mut left = cut + 1;
+                self.map.retain(|_, (_, _, until)| {
+                    if left > 0 && *until <= edge {
+                        left -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
         self.map.insert(key, (reply.to_vec(), now, now + ttl));
@@ -323,7 +335,8 @@ impl Client {
             inner.reply(&asker, &reply);
             return true;
         }
-        let key = cache_key(msg);
+        let epoch = inner.epoch();
+        let key = cache_key(msg).map(|k| merge_key(k, epoch));
         if let Some((list, kept)) = key.as_ref().and_then(|k| {
             inner.waiting.borrow_mut().get_mut(k).map(|l| {
                 let kept = l.len() < MERGE_MAX;
@@ -336,7 +349,6 @@ impl Client {
             tracing::debug!(target: "rv::dns", "{} merged waiting={list}", qname(msg).unwrap_or_default());
             return kept;
         }
-        let epoch = inner.epoch();
         let hops = match inner.handler.dns_route(msg) {
             DnsRoute::Reply(r) => {
                 inner.reply(&asker, &r);
@@ -371,6 +383,12 @@ impl Client {
     }
 }
 
+fn merge_key(mut k: Vec<u8>, e: Epoch) -> Vec<u8> {
+    k.extend_from_slice(&e.generation.to_le_bytes());
+    k.extend_from_slice(&e.net.to_le_bytes());
+    k
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Epoch {
     generation: u64,
@@ -385,9 +403,9 @@ impl Inner {
         InFlight { inner: self.clone(), key }
     }
 
-    fn answer(&self, asker: &Asker, query: &[u8], reply: &[u8]) {
+    fn answer(&self, epoch: Epoch, asker: &Asker, query: &[u8], reply: &[u8]) {
         self.reply(asker, reply);
-        let merged = cache_key(query).and_then(|k| self.waiting.borrow_mut().remove(&k)).unwrap_or_default();
+        let merged = cache_key(query).and_then(|k| self.waiting.borrow_mut().remove(&merge_key(k, epoch))).unwrap_or_default();
         for (asker, q) in merged {
             if let Some(r) = for_query(reply.to_vec(), &q) {
                 self.reply(&asker, &r);
@@ -597,7 +615,7 @@ async fn resolve(inner: Rc<Inner>, msg: Vec<u8>, hops: Vec<(DnsHop, Duration)>, 
             }
             DnsRoute::Reply(r) => {
                 inner.inflight.set(inner.inflight.get().saturating_sub(1));
-                inner.answer(&asker, &msg, &r);
+                inner.answer(epoch, &asker, &msg, &r);
                 return;
             }
             DnsRoute::Lookup(name) => {
@@ -616,10 +634,10 @@ async fn resolve(inner: Rc<Inner>, msg: Vec<u8>, hops: Vec<(DnsHop, Duration)>, 
     );
     if let Some(reply) = done.or(fallback) {
         inner.remember(epoch, &msg, &reply);
-        inner.answer(&asker, &msg, &reply);
+        inner.answer(epoch, &asker, &msg, &reply);
     } else if let Some(fail) = servfail(&msg) {
         inner.remember(epoch, &msg, &fail);
-        inner.answer(&asker, &msg, &fail);
+        inner.answer(epoch, &asker, &msg, &fail);
     }
 }
 
@@ -628,7 +646,7 @@ async fn lookup(inner: Rc<Inner>, msg: Vec<u8>, name: String, asker: Asker, epoc
     inner.inflight.set(inner.inflight.get().saturating_sub(1));
     if let Some(reply) = reply {
         inner.remember(epoch, &msg, &reply);
-        inner.answer(&asker, &msg, &reply);
+        inner.answer(epoch, &asker, &msg, &reply);
     }
 }
 
@@ -1697,5 +1715,37 @@ mod tests {
                 assert!(task.is_finished());
             })
             .await;
+    }
+    #[tokio::test(start_paused = true)]
+    async fn review_new_network_query_starts_new_lookup() {
+        tokio::task::LocalSet::new().run_until(async {
+            let h = Rc::new(Slow { calls: Cell::new(0), delay: Some(Duration::from_millis(300)) });
+            let (c, packets, net) = client(h.clone());
+            let (app, peer) = (APP.parse().unwrap(), PEER.parse().unwrap());
+            let mut q = query("repeat.test");
+            q[..2].copy_from_slice(&1u16.to_be_bytes());
+            c.query(&q, app, peer);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(h.calls.get(), 1);
+            net.send(1).unwrap();
+            q[..2].copy_from_slice(&2u16.to_be_bytes());
+            c.query(&q, app, peer);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            eprintln!("upstream={} answer_ids={:?} cache={}", h.calls.get(), ids(&packets), c.inner.cache.borrow().map.len());
+            assert_eq!(h.calls.get(), 2);
+        }).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_full_cache_does_not_forget_every_live_answer() {
+        let mut c = Cache::default();
+        for n in 0..=CACHE_MAX {
+            let q = query(&format!("host{n}.test"));
+            assert!(c.put(&q, &reply(&q, &[300], 0)));
+            if n + 1 == CACHE_MAX {
+                assert_eq!(c.map.len(), CACHE_MAX);
+            }
+        }
+        assert!(c.map.len() > 1, "entries after inserting 1025th answer = {}", c.map.len());
     }
 }

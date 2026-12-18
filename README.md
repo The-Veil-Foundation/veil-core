@@ -4,7 +4,7 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 
 > **Upstream attribution / Авторство:**
 > Based on `core/` from **[yzewe/ryNet](https://github.com/yzewe/ryNet)** by **[@yzewe](https://github.com/yzewe)**
-> (commit [`24514fc`](https://github.com/yzewe/ryNet/commit/24514fc27939664423e53bb68d5e2fc9a8704eea), 2026-12-10).
+> (commit [`1b746e0`](https://github.com/yzewe/ryNet/commit/1b746e09ab19650af5056502f29db6cf330a1e49), `v1.23.0`, 2026-12-14).
 > Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
 
 ---

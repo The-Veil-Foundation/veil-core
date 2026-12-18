@@ -172,6 +172,8 @@ pub fn system_dns() -> Vec<IpAddr> {
         for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
             if let Some(ip) = l.trim().strip_prefix("nameserver").and_then(|a| a.trim().parse::<IpAddr>().ok())
                 && !ip.is_loopback()
+                && ip != IpAddr::V4(V4.1)
+                && ip != IpAddr::V6(V6.1)
                 && !out.contains(&ip)
             {
                 out.push(ip);

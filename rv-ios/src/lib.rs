@@ -139,7 +139,7 @@ fn prepare(
         log_apps: false,
         on_failing: None,
         dns: Vec::new(),
-        background: false,
+        background: opts_json.get("background").and_then(|v| v.as_bool()).unwrap_or(false),
         proxy_hosts: Vec::new(),
     };
     if rv_core::engine::tunnel_dns(&mut profile_owned, &opts, &[]) {
@@ -493,23 +493,11 @@ fn ping(
     ctx: *mut c_void,
 ) -> Result<String, String> {
     let wanted: Vec<String> = serde_json::from_str(remarks).map_err(|e| e.to_string())?;
-    let all = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
+    let all = rv_config::parse_subscription_dial(config).map_err(|e| e.to_string())?;
     let tune_json: serde_json::Value = serde_json::from_str(tune).unwrap_or_default();
     rv_net::bootstrap::configure(tune_json.get("serverDns").and_then(|v| v.as_str()).unwrap_or("auto")).map_err(|e| e.to_string())?;
     let tune = rv_core::tune::Tune::from_json(&tune_json)?;
-    let mut names: Vec<String> = Vec::new();
-    let mut profiles: Vec<rv_config::Profile> = Vec::new();
-    let mut broken: Vec<(String, String)> = Vec::new();
-    for r in &wanted {
-        let Some(mut p) = rv_config::find_profile(&all, r) else { continue };
-        match tune.apply(&mut p) {
-            Ok(()) => {
-                names.push(p.remarks.clone());
-                profiles.push(p);
-            }
-            Err(e) => broken.push((p.remarks.clone(), e)),
-        }
-    }
+    let rv_core::ping::Batch { names, profiles, broken } = rv_core::ping::prepare(all, wanted, &tune);
     let send = |name: &str, ms: i32, e: Option<&str>| {
         let Some(cb) = cb else { return };
         let n = out(name);
@@ -522,12 +510,7 @@ fn ping(
         send(name, -1, Some(e));
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let opts = rv_core::ping::Opts {
-        parallel: parallel.max(0) as usize,
-        timeout: std::time::Duration::from_millis(if timeout_ms > 0 { timeout_ms as u64 } else { 5000 }),
-        url: rv_core::ping::ProbeUrl::parse(ping_url).unwrap_or_default(),
-        cancel: None,
-    };
+    let opts = rv_core::ping::Opts::for_batch(parallel.max(0) as usize, timeout_ms.max(0) as u64, ping_url);
     let res = rt.block_on(rv_core::ping::ping_stream(profiles, rv_core::ping::Mode::from_code(mode), None, opts, |i, r| match r {
         Ok(ms) => send(&names[i], *ms as i32, None),
         Err(e) => send(&names[i], -1, Some(e.as_str())),

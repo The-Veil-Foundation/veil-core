@@ -190,6 +190,7 @@ fn main() {
                     .map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
                 let _ = core.send(core::Cmd::Ping {
+                    ticket: core::PING_CANCEL.ticket(),
                     generation: n("generation", 0),
                     text: s("text"),
                     names,
@@ -217,7 +218,7 @@ fn main() {
             }
             "speed" => core::speedtest(s("text"), s("profile"), v.get("options").cloned().unwrap_or_else(|| json!({}))),
             "speedCancel" => core::SPEED_CANCEL.store(true, std::sync::atomic::Ordering::Relaxed),
-            "pingCancel" => core::PING_CANCEL.store(true, std::sync::atomic::Ordering::Relaxed),
+            "pingCancel" => core::PING_CANCEL.cancel(),
             "probe" => {
                 let _ = core.send(core::Cmd::Probe {
                     text: s("text"),

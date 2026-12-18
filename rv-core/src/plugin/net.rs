@@ -79,14 +79,15 @@ impl Ctx {
         }
         let p = &self.perms;
         let h = host.trim_end_matches('.').to_ascii_lowercase();
+        let preset = self.default_hosts.iter().any(|d| d.eq_ignore_ascii_case(&h));
         if let Ok(ip) = h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
             self.allow_ip(ip, false)?;
-            if p.net_any || p.hosts.iter().any(|x| x == &h) || p.net_lan && is_local(ip) {
+            if preset || p.net_any || p.hosts.iter().any(|x| x == &h) || p.net_lan && is_local(ip) {
                 return Ok(false);
             }
             return Err(denied(format!("{host} is not the plugin's server and not in its permissions")));
         }
-        if p.net_any || p.hosts.iter().any(|pat| host_matches(pat, &h)) {
+        if preset || p.net_any || p.hosts.iter().any(|pat| host_matches(pat, &h)) {
             return Ok(false);
         }
         Err(denied(format!("{host} is not the plugin's server and not in its permissions")))

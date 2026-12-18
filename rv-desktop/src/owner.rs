@@ -63,6 +63,16 @@ mod tests {
         assert_eq!(parse_addr("00000000000000000000000001000000:0016"), Some("[::1]:22".parse().unwrap()));
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn missing_procfs_returns_no_owner() {
+        if !std::path::Path::new("/proc/net/tcp").exists() {
+            let addr = "127.0.0.1:8080".parse().unwrap();
+            assert!(owner()(true, addr, addr).is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn finds_self() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

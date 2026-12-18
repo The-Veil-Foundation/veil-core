@@ -126,6 +126,8 @@ pub struct Permissions {
     pub memory_mb: u32,
     #[serde(default)]
     pub keepalive: bool,
+    #[serde(default)]
+    pub routes: bool,
 }
 
 fn default_memory() -> u32 {
@@ -134,7 +136,7 @@ fn default_memory() -> u32 {
 
 impl Default for Permissions {
     fn default() -> Self {
-        Self { hosts: Vec::new(), net_any: false, net_lan: false, storage: false, memory_mb: default_memory(), keepalive: false }
+        Self { hosts: Vec::new(), net_any: false, net_lan: false, storage: false, memory_mb: default_memory(), keepalive: false, routes: false }
     }
 }
 
@@ -155,6 +157,9 @@ impl Permissions {
         }
         if self.keepalive {
             out.push("keepalive");
+        }
+        if self.routes {
+            out.push("routes");
         }
         out
     }

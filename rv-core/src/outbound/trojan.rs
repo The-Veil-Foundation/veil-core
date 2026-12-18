@@ -96,6 +96,7 @@ impl TrojanOutbound {
         };
         pkt(&mut w, first_dst, &first);
         crate::udp_write(&mut s, &w).await?;
+        rv_stats::add(rv_stats::Slot::VpnUp, first.len() as u64);
         let mut rbuf = super::ReadBuffer::default();
         let idle = tokio::time::sleep(UDP_IDLE);
         tokio::pin!(idle);
@@ -106,8 +107,13 @@ impl TrojanOutbound {
                     let Some((dst, data)) = p else { return Ok(()) };
                     w.clear();
                     pkt(&mut w, dst, &data);
-                    crate::udp_drain(rx, &mut w, pkt);
+                    let mut payload = data.len();
+                    crate::udp_drain(rx, &mut w, |w, dst, data| {
+                        pkt(w, dst, data);
+                        payload += data.len();
+                    });
                     crate::udp_write(&mut s, &w).await?;
+                    rv_stats::add(rv_stats::Slot::VpnUp, payload as u64);
                     crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
                 }
                 n = rbuf.fill(&mut s) => {

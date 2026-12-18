@@ -260,6 +260,7 @@ impl Client {
         encode_uot_packet(&mut pkt_buf, first.0, &first.1);
         stream.write_all(&pkt_buf).await.map_err(Error::Io)?;
         stream.flush().await.map_err(Error::Io)?;
+        rv_stats::add(rv_stats::Slot::VpnUp, first.1.len() as u64);
 
         let (mut rd, mut wr) = tokio::io::split(stream);
         loop {
@@ -270,6 +271,7 @@ impl Client {
                         encode_uot_packet(&mut pkt_buf, dst, &payload);
                         wr.write_all(&pkt_buf).await.map_err(Error::Io)?;
                         wr.flush().await.map_err(Error::Io)?;
+                        rv_stats::add(rv_stats::Slot::VpnUp, payload.len() as u64);
                     }
                     None => return Ok(()),
                 },

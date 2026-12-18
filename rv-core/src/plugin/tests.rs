@@ -76,6 +76,25 @@ fn modules_with_foreign_imports_or_missing_exports_are_refused() {
 }
 
 #[test]
+fn update_keeps_denied_permissions() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let m = manifest(json!({ "id": "dev.rynet.deny", "permissions": { "net_lan": true } }));
+    let wasm = module(
+        &format!(
+            r#"{EXPORTS} (func (export "rn_init") (result i32) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#
+        ),
+        &m,
+    );
+    let dir = fresh_dir();
+    assert!(init(&dir).is_empty());
+    install(&wasm, vec!["net_lan".into()]).unwrap();
+    assert!(!by_id("dev.rynet.deny").unwrap().permissions().net_lan);
+    install(&wasm, Vec::new()).unwrap();
+    assert!(!by_id("dev.rynet.deny").unwrap().permissions().net_lan);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rnp_files_install_and_foreign_or_newer_ones_are_refused() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let m = manifest(json!({ "id": "dev.rynet.rnp" }));
@@ -115,6 +134,23 @@ fn install_wat(body: &str, extra: Value) -> Arc<Plugin> {
     let m = manifest(extra);
     install(&module(body, &m), Vec::new()).unwrap();
     by_id(m["id"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn plugin_routes_are_kept_only_with_the_permission() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let list = r#"["10.50.0.0/16","bad","fd7a:115c:a1e0::/48"]"#;
+    let data: String = list.bytes().map(|b| format!("\\{b:02x}")).collect();
+    let body = format!(
+        r#"(import "rynet" "routes" (func $routes (param i32 i32) (result i32))) {EXPORTS} (data (i32.const 1024) "{data}") (func (export "rn_init") (result i32) (drop (call $routes (i32.const 1024) (i32.const {}))) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#,
+        list.len()
+    );
+    let p = install_wat(&body, json!({ "id": "dev.rynet.routes", "permissions": { "routes": true } }));
+    instance::Instance::start(Rc::new(Ctx::offline(p.clone())), true).unwrap();
+    assert_eq!(p.routes(), ["10.50.0.0/16", "fd7a:115c:a1e0::/48"]);
+    let q = install_wat(&body, json!({ "id": "dev.rynet.noroutes" }));
+    instance::Instance::start(Rc::new(Ctx::offline(q.clone())), true).unwrap();
+    assert!(q.routes().is_empty());
 }
 
 #[test]
@@ -884,6 +920,34 @@ fn stand_wireguard_directly_and_through_turn() {
             let text = String::from_utf8_lossy(&body);
             assert!(text.starts_with("HTTP/1.1 "), "{what}: {text}");
             eprintln!("{what}: internet through the stand in {:?}", t0.elapsed());
+        }
+    });
+}
+
+#[test]
+fn review_idle_plugin_stops_after_a_minute_despite_internal_events() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = install_wat(
+        &format!(
+            r#"{EXPORTS} (func (export "rn_init") (result i32) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#
+        ),
+        json!({}),
+    );
+    run(async {
+        tokio::time::pause();
+        for background_events in [false, true] {
+            let inst = instance::Instance::start(Rc::new(Ctx::offline(p.clone())), true).unwrap();
+            assert!(!inst.ctx.perms.keepalive);
+            let task = tokio::task::spawn_local(instance::drive(inst.clone()));
+            for _ in 0..65 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if background_events {
+                    inst.shared.push(rv_plugin_abi::ev::TIMER, 1, 0);
+                }
+            }
+            eprintln!("after 65s: background_events={background_events} apps={} dead={}", inst.shared.apps.get(), inst.dead());
+            assert!(inst.dead());
+            task.await.unwrap();
         }
     });
 }

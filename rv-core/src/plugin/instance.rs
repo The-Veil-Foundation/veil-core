@@ -155,6 +155,7 @@ impl Drop for Instance {
 
 pub(super) async fn drive(inst: Rc<Instance>) {
     let diag = &inst.ctx.plugin.diag;
+    let mut since: Option<tokio::time::Instant> = None;
     loop {
         while let Some((k, a, b)) = inst.shared.pop() {
             if inst.dead() {
@@ -171,9 +172,15 @@ pub(super) async fn drive(inst: Rc<Instance>) {
             return;
         }
         let idle = inst.shared.apps.get() == 0 && !inst.ctx.perms.keepalive;
+        if idle {
+            since.get_or_insert_with(tokio::time::Instant::now);
+        } else {
+            since = None;
+        }
+        let deadline = since.map(|t| t + IDLE);
         tokio::select! {
             _ = inst.shared.wake.notified() => {}
-            _ = tokio::time::sleep(IDLE), if idle => {
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
                 if inst.shared.apps.get() == 0 {
                     let _ = inst.dispatch(ev::STOP, 0, 0);
                     inst.kill("plugin idle");

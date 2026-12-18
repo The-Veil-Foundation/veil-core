@@ -32,7 +32,17 @@ fn parse_addr_any_input() {
 #[kani::unwind(22)]
 fn udp_open_plain_any_input() {
     let keys = Keys { cipher: Cipher::Aes128, v2022: false, key: Vec::new(), identity: Vec::new() };
-    let mut codec = UdpCodec { k: &keys, rng: SystemRandom::new(), session: 0, packet: 0, aes: None, plain: true };
+    let mut codec = UdpCodec {
+        k: &keys,
+        rng: SystemRandom::new(),
+        session: 0,
+        packet: 0,
+        aes: None,
+        plain: true,
+        legacy: None,
+        replay: VecDeque::new(),
+        salts: SaltLog::default(),
+    };
     let mut buf: [u8; 21] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());

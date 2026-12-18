@@ -190,10 +190,10 @@ impl Client {
                         } else {
                             Err(String::from_utf8_lossy(&payload).into_owned())
                         };
-                        if let Some(st) = s.streams.borrow_mut().get_mut(&sid) {
-                            if let Some(ack) = st.synack_tx.take() {
-                                let _ = ack.send(res);
-                            }
+                        if let Some(st) = s.streams.borrow_mut().get_mut(&sid)
+                            && let Some(ack) = st.synack_tx.take()
+                        {
+                            let _ = ack.send(res);
                         }
                     }
                     CMD_PSH => {

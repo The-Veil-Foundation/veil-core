@@ -489,10 +489,11 @@ async fn handle_control_conn(mut stream: TcpStream, state: &ControlState) -> std
             let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.parse().unwrap_or(0);
-            } else if k.eq_ignore_ascii_case("authorization") && !state.secret.is_empty() {
-                if let Some(tok) = v.strip_prefix("Bearer ") {
-                    auth_ok = tok.trim() == state.secret.as_str();
-                }
+            } else if k.eq_ignore_ascii_case("authorization")
+                && !state.secret.is_empty()
+                && let Some(tok) = v.strip_prefix("Bearer ")
+            {
+                auth_ok = tok.trim() == state.secret.as_str();
             }
         }
     }
@@ -696,12 +697,12 @@ fn ping_command(cfg_path: &str, command: &str) -> Result<(), String> {
     let mut ids = Vec::with_capacity(req.items.len());
     for item in req.items {
         let s = serde_json::to_string(&item.profile).map_err(|e| e.to_string())?;
-        if let Ok(parsed) = rv_config::parse_subscription_dial(&s) {
-            if let Some(p) = parsed.into_iter().next() {
-                profiles.push(p);
-                ids.push(item.id);
-                continue;
-            }
+        if let Ok(parsed) = rv_config::parse_subscription_dial(&s)
+            && let Some(p) = parsed.into_iter().next()
+        {
+            profiles.push(p);
+            ids.push(item.id);
+            continue;
         }
         if command == "speedtest" {
             return Err("invalid speedtest profile".into());

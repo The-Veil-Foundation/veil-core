@@ -327,7 +327,7 @@ impl Device for Dev {
     }
 
     fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<TxTok<'_>> {
-        (self.tx.len() < QUEUE_CAP).then(|| TxTok(&mut self.tx))
+        (self.tx.len() < QUEUE_CAP).then_some(TxTok(&mut self.tx))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

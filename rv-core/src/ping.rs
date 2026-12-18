@@ -15,6 +15,12 @@ pub struct Cancellation {
     changed: tokio::sync::Notify,
 }
 
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Cancellation {
     pub const fn new() -> Self {
         Self { generation: std::sync::atomic::AtomicU64::new(0), changed: tokio::sync::Notify::const_new() }

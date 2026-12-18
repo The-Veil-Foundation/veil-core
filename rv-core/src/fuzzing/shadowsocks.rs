@@ -17,7 +17,17 @@ pub fn server(data: &[u8]) {
         assert_eq!(addr, want);
     }
     let keys = Keys { cipher: Cipher::Aes128, v2022: false, key: Vec::new(), identity: Vec::new() };
-    let mut codec = UdpCodec { k: &keys, rng: SystemRandom::new(), session: 0, packet: 0, aes: None, plain: true };
+    let mut codec = UdpCodec {
+        k: &keys,
+        rng: SystemRandom::new(),
+        session: 0,
+        packet: 0,
+        aes: None,
+        plain: true,
+        legacy: None,
+        replay: VecDeque::new(),
+        salts: SaltLog::default(),
+    };
     let mut b = data.to_vec();
     let (len, whole) = (b.len(), b.as_ptr() as usize);
     if let Some((_, payload)) = codec.open(&mut b) {

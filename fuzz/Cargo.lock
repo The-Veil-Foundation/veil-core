@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "rv-config"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "hex",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "rv-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "base64",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "rv-net"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "h2",
@@ -1163,26 +1163,25 @@ dependencies = [
 
 [[package]]
 name = "rv-rules"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aho-corasick",
  "regex-lite",
  "ring",
  "serde_json",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
 name = "rv-stats"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rv-tls"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "brotli-decompressor",
@@ -1209,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "rv-tun"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "rv-stats",
@@ -1220,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "rv-vless"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "rand",
@@ -1233,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "rv-xhttp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-compression",
  "base64",

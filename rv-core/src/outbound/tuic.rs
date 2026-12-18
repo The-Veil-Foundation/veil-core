@@ -88,13 +88,15 @@ impl Client {
             _ => (t.address.clone(), false, rv_tls::Pins::default(), vec![b"h3".to_vec()]),
         };
 
-        let mut quic = QuicParams::default();
-        quic.congestion = match t.congestion_control.as_str() {
-            "new_reno" | "reno" => "reno".into(),
-            _ => "bbr".into(),
+        let quic = QuicParams {
+            congestion: match t.congestion_control.as_str() {
+                "new_reno" | "reno" => "reno".into(),
+                _ => "bbr".into(),
+            },
+            keep_alive_period: 15,
+            max_idle_timeout: 60,
+            ..QuicParams::default()
         };
-        quic.keep_alive_period = 15;
-        quic.max_idle_timeout = 60;
 
         let udp_mode = if t.udp_relay_mode == "quic" {
             UdpRelayMode::Quic
@@ -278,10 +280,10 @@ fn spawn_readers(conn: &Rc<Conn>) {
                 Ok(b) => b,
                 Err(_) => return,
             };
-            if let Some((assoc_id, src, payload)) = reasm.feed(&dg) {
-                if let Some(tx) = c.sessions.borrow().get(&assoc_id).cloned() {
-                    let _ = tx.try_send((src, payload));
-                }
+            if let Some((assoc_id, src, payload)) = reasm.feed(&dg)
+                && let Some(tx) = c.sessions.borrow().get(&assoc_id).cloned()
+            {
+                let _ = tx.try_send((src, payload));
             }
         }
     });
@@ -300,14 +302,13 @@ fn spawn_readers(conn: &Rc<Conn>) {
                 let Ok(buf) = uni.read_to_end(65536).await else {
                     return;
                 };
-                if let Ok(Some(pkt)) = decode_packet_fragment(&buf) {
-                    if pkt.frag_total == 1
-                        && let Some(src) = pkt.addr
-                        && let Some(c) = c_inner.upgrade()
-                        && let Some(tx) = c.sessions.borrow().get(&pkt.assoc_id).cloned()
-                    {
-                        let _ = tx.try_send((src, pkt.payload.to_vec()));
-                    }
+                if let Ok(Some(pkt)) = decode_packet_fragment(&buf)
+                    && pkt.frag_total == 1
+                    && let Some(src) = pkt.addr
+                    && let Some(c) = c_inner.upgrade()
+                    && let Some(tx) = c.sessions.borrow().get(&pkt.assoc_id).cloned()
+                {
+                    let _ = tx.try_send((src, pkt.payload.to_vec()));
                 }
             });
         }

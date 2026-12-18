@@ -81,7 +81,7 @@ impl Cache {
         let Some(key) = cache_key(query) else { return true };
         let ttl = match reply_ttl(reply) {
             Some(ttl) if ttl > 0 => Duration::from_secs(ttl as u64),
-            None if reply[3] & 0x0f == 2 => FAIL_TTL,
+            None if reply[2] & 0x02 == 0 && reply[3] & 0x0f == 2 => FAIL_TTL,
             _ => return true,
         };
         if reply.len() > CACHE_REPLY_MAX {
@@ -1190,6 +1190,20 @@ mod tests {
                 assert!(h.calls.get() > asked, "asked again once it expired");
             })
             .await;
+    }
+
+    #[test]
+    fn truncated_servfail_is_not_cached() {
+        let q = query("trunc.test");
+        let mut r = servfail(&q).unwrap();
+        r[2] |= 0x02; // TC=1
+        let mut cache = Cache::default();
+        assert!(cache.put(&q, &r));
+        assert!(cache.get(&q).is_none(), "truncated SERVFAIL must not be cached");
+
+        r[2] &= !0x02;
+        assert!(cache.put(&q, &r));
+        assert!(cache.get(&q).is_some(), "complete SERVFAIL should be cached");
     }
 
     #[tokio::test(start_paused = true)]

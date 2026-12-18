@@ -150,13 +150,17 @@ pub fn cache(data: &[u8]) {
         let before = Instant::now();
         assert_eq!(c.put(q, &r), answers(q, &r));
         assert!(c.map.len() <= CACHE_MAX);
-        if let (true, Some(k), Some(t)) = (answers(q, &r), cache_key(q), reply_ttl(&r))
-            && t > 0
+        let ttl = match reply_ttl(&r) {
+            Some(t) if t > 0 => Some(Duration::from_secs(u64::from(t))),
+            None if r.len() >= 12 && r[2] & 0x02 == 0 && r[3] & 0x0f == 2 => Some(FAIL_TTL),
+            _ => None,
+        };
+        if let (true, Some(k), Some(ttl)) = (answers(q, &r), cache_key(q), ttl)
             && r.len() <= CACHE_REPLY_MAX
         {
             stored.insert(k, r);
             let found = c.get(q).is_some();
-            if Instant::now() < before + Duration::from_secs(u64::from(t)) {
+            if Instant::now() < before + ttl {
                 assert!(found, "только что сохранённый ответ не найден");
             }
         }

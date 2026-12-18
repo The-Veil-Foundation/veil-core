@@ -177,6 +177,13 @@ pub async fn ping_url(profile: &Profile, mode: Mode, protect: Option<Protect>, t
     crate::engine::first_ok(runs).await.unwrap_or_else(|| Err(Error::Config("no candidates".into())))
 }
 
+fn is_udp_only(kind: &rv_config::OutboundKind) -> bool {
+    matches!(
+        kind,
+        rv_config::OutboundKind::Hysteria2(_) | rv_config::OutboundKind::Tuic(_) | rv_config::OutboundKind::WireGuard(_)
+    )
+}
+
 async fn ping_outbound(
     profile: &Profile,
     ob: &rv_config::Outbound,
@@ -188,17 +195,20 @@ async fn ping_outbound(
     let chained = ob.stream.sockopt.dialer_proxy.as_deref().is_some_and(|d| d != crate::tune::FRAGMENT);
     let mode = match mode {
         Mode::Icmp | Mode::Tcp if chained => Mode::Proxy,
-        Mode::Tcp if matches!(ob.kind, rv_config::OutboundKind::Hysteria2(_)) => {
+        Mode::Tcp if is_udp_only(&ob.kind) => {
             if rv_net::icmp_allowed() {
                 Mode::Icmp
             } else {
                 Mode::Proxy
             }
         }
-        Mode::Icmp if !rv_net::icmp_allowed() => match ob.kind {
-            rv_config::OutboundKind::Hysteria2(_) => Mode::Proxy,
-            _ => Mode::Tcp,
-        },
+        Mode::Icmp if !rv_net::icmp_allowed() => {
+            if is_udp_only(&ob.kind) {
+                Mode::Proxy
+            } else {
+                Mode::Tcp
+            }
+        }
         m => m,
     };
     let mut start = Instant::now();
@@ -216,7 +226,7 @@ async fn ping_outbound(
             }
             Mode::ProxyWarm => probe_twice(&Proxy::build(profile, &ob.tag, protect)?, url).await.map(Some),
             Mode::Tcp => {
-                if matches!(ob.kind, rv_config::OutboundKind::Hysteria2(_)) {
+                if is_udp_only(&ob.kind) {
                     return Err(Error::Unsupported("tcp ping of udp protocol".into()));
                 }
                 let (address, port) = ob.kind.server().ok_or_else(|| Error::Unsupported("no server".into()))?;

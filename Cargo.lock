@@ -1778,6 +1778,7 @@ dependencies = [
  "rv-core",
  "rv-host",
  "rv-net",
+ "rv-rules",
  "rv-stats",
  "rv-tun",
  "serde",

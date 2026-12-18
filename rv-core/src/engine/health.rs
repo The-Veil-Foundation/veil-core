@@ -1,6 +1,11 @@
 use super::*;
 
 impl Engine {
+    /// The current failure window closes on the next success or network reset.
+    pub fn is_failing(&self) -> bool {
+        self.fail_signaled.get() != 0
+    }
+
     pub(super) fn note_proxy(&self, ok: bool) {
         self.note_proxy_at(ok, Instant::now());
     }
@@ -22,10 +27,12 @@ impl Engine {
         self.fail_since.set(Some(since));
         let last = self.fail_signaled.get();
         let due = if last == 0 { n >= FAILING_STREAK && now.duration_since(since) >= FAILING_SPAN } else { n >= last + FAILING_STREAK * 4 };
-        if due && let Some(f) = &self.on_failing {
+        if due {
             self.fail_signaled.set(n);
             tracing::info!(target: "rv::core", "server failing: {n} connections in a row over {}s", now.duration_since(since).as_secs());
-            f();
+            if let Some(f) = &self.on_failing {
+                f();
+            }
         }
     }
 

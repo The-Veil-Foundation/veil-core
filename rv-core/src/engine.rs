@@ -1553,6 +1553,7 @@ mod tests {
         assert_eq!(n(), 0);
         let late = t1 + FAILING_SPAN;
         e.note_proxy_at(false, late);
+        assert!(e.is_failing());
         assert_eq!(n(), 1);
         for _ in 0..FAILING_STREAK * 4 - 1 {
             e.note_proxy_at(false, late);
@@ -1561,6 +1562,7 @@ mod tests {
         e.note_proxy_at(false, late);
         assert_eq!(n(), 2);
         e.note_proxy_at(true, late);
+        assert!(!e.is_failing());
         for _ in 0..FAILING_STREAK * 2 {
             e.note_proxy_at(false, late + Duration::from_secs(1));
         }

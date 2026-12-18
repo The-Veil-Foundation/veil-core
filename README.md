@@ -47,11 +47,20 @@ For TUN traffic the source port comes from the original TCP or UDP packet. For l
 it is the client's port on the connection to Veil Core. This port is often ephemeral, so use process rules when
 the goal is to select an application. Internal lookups with no client port skip source-port rules.
 
+## Desktop commands and network events
+
+- `check -c config.json` validates every profile with the same engine builder as `run`. It opens no listeners or tunnel. Optional `options.tune` accepts the core's `chain`, `servers` with `backups`, and `fragment` settings.
+- `ping -c ping.json` accepts `items` containing a string `id` and a JSON `profile`. Set `mode` to `tcp`, `icmp`, `proxy` or `proxy_warm`. An explicit `method` of `GET` or `HEAD` overrides the URL fragment. On macOS, supply the physical `interface` and an array of resolver IPs in `dns` while TUN is active. Each result is one JSON line with `id` and `ms`. Stop the child to cancel the batch.
+- `countries -c ping.json` returns the exit country for each profile. `speedtest -c ping.json` requires one profile and reports ping in milliseconds and transfer rates in bits per second. Both contact external services through the selected node.
+- `mihomo -c rules.txt` translates rule lines into routing rules, warnings and rule-set references. `rule-set -c payload.yaml --behavior ipcidr` converts a rule-set payload. These commands do not import a full YAML proxy configuration.
+- On the authenticated loopback API, `GET /health` reports the active engine's failure window. `POST /network-changed` refreshes DNS, resets pools and drops stale connections. `GET /traffic` streams rates and cumulative counters, and `GET /connections` returns a snapshot.
+- The macOS helper sets `VEIL_TUN_RECOVERY` to a root-owned file for `run` and invokes `recover` after an abnormal exit. The snapshot contains the previous DNS settings and physical routes.
+
 ## Workspace Crates
 
 | Crate | Purpose |
 |---|---|
-| `rv-config` | Xray JSON, sing-box JSON (including `endpoints`), and share-link parsers (`vless://`, `vmess://`, `trojan://`, `hysteria2://`, `ss://`, `socks://`, `http://`) |
+| `rv-config` | Xray JSON, sing-box JSON (including `endpoints`), and share-link parsers (`vless://`, `vmess://`, `trojan://`, `hysteria2://`, `ss://`, `tuic://`, `anytls://`, `wg://`, `wireguard://`, `tg://socks`, `socks://`, `http://`) |
 | `rv-tls` | Custom TLS 1.3 client with byte-exact uTLS fingerprints (Chrome, Firefox, Safari, iOS, Edge), REALITY, Vision direct |
 | `rv-net` | Happy-eyeballs dialer, `protect()` interface binding, TLS ClientHello fragmentation, direct UDP bootstrap DNS |
 | `rv-vless` | VLESS, XTLS Vision, XUDP |

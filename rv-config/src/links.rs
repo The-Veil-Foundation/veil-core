@@ -166,6 +166,11 @@ fn parse_link(line: &str) -> Option<Value> {
             scheme.to_ascii_lowercase().as_str(),
             "vless"
                 | "vmess"
+                | "tuic"
+                | "anytls"
+                | "wireguard"
+                | "wg"
+                | "tg"
                 | "trojan"
                 | "hysteria2"
                 | "hy2"
@@ -203,6 +208,23 @@ fn parse_link(line: &str) -> Option<Value> {
         }
     }
     let l = split_link(line)?;
+    if l.scheme == "tg" {
+        if !l.host.eq_ignore_ascii_case("socks") {
+            return None;
+        }
+        let host = l.get("server")?;
+        let port = l.get("port")?.parse::<u16>().ok().filter(|&p| p > 0)?;
+        let name = if l.name.is_empty() { l.get("remarks").or(l.get("remark")).unwrap_or(host) } else { &l.name };
+        let mut server = json!({"address":host, "port":port});
+        if let Some(user) = l.get("user") {
+            server["users"] = json!([{"user":user, "pass":l.get("pass").unwrap_or("")}]);
+        }
+        return Some(profile(
+            name,
+            l.description.clone(),
+            json!({"tag":"proxy", "protocol":"socks", "settings":{"servers":[server],"version":"5"}}),
+        ));
+    }
     let name = if l.name.is_empty() { format!("{}:{}", l.host, l.port) } else { l.name.clone() };
     let proxy = match l.scheme.as_str() {
         "vless" => {
@@ -223,6 +245,51 @@ fn parse_link(line: &str) -> Option<Value> {
             "settings": { "servers": [{ "address": l.host, "port": l.port_json(), "password": l.user }] },
             "streamSettings": stream_with_default_security(&l, "tls")
         }),
+        "tuic" | "anytls" => {
+            let mut settings = json!({"address": l.host, "port": l.port_json()});
+            if l.scheme == "tuic" {
+                let (uuid, password) = l.user.split_once(':')?;
+                settings["uuid"] = json!(uuid);
+                settings["password"] = json!(password);
+                settings["congestion_control"] = json!(l.get("congestion_control").or(l.get("congestion")).unwrap_or("bbr"));
+                settings["udp_relay_mode"] = json!(l.get("udp_relay_mode").unwrap_or("native"));
+            } else {
+                settings["password"] = json!(l.user.strip_prefix(':').unwrap_or(&l.user));
+            }
+            let mut stream = stream_with_default_security(&l, "tls");
+            if let Some(tls) = stream.get_mut("tlsSettings") {
+                if l.flag("allow_insecure") {
+                    tls["allowInsecure"] = json!(true);
+                }
+                if tls["serverName"] == "" {
+                    tls["serverName"] = json!(l.get("host").unwrap_or(&l.host));
+                }
+            }
+            json!({"tag":"proxy", "protocol":l.scheme, "settings":settings, "streamSettings":stream})
+        }
+        "wg" | "wireguard" => {
+            let private = if l.user.is_empty() { l.get("privatekey").or(l.get("secretkey"))? } else { &l.user };
+            let public = l.get("publickey").or(l.get("public_key")).or(l.get("peer_public_key"))?;
+            let mut peer = json!({"address":l.host,"port":l.port_json(),"public_key":public});
+            if let Some(key) = l.get("presharedkey").or(l.get("pre_shared_key")) {
+                peer["pre_shared_key"] = json!(key);
+            }
+            if let Some(r) = l.get("reserved") {
+                let bytes: Vec<u8> = r.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>().ok()?;
+                if bytes.len() != 3 {
+                    return None;
+                }
+                peer["reserved"] = json!(bytes);
+            }
+            let mut settings = json!({"private_key":private, "peers":[peer]});
+            if let Some(a) = l.get("address").or(l.get("ip")) {
+                settings["address"] = json!(a.split(',').map(str::trim).collect::<Vec<_>>());
+            }
+            if let Some(mtu) = l.get("mtu") {
+                settings["mtu"] = json!(mtu.parse::<u16>().ok()?);
+            }
+            json!({"tag":"proxy", "protocol":"wireguard", "settings":settings})
+        }
         "hysteria2" | "hy2" => hysteria2(&l),
         "hysteria" => json!({ "tag": "proxy", "protocol": "hysteria1" }),
         "socks" | "socks5" | "socks5h" | "socks4" | "socks4a" | "http" | "https" | "http-proxy" | "https-proxy" => {
@@ -618,6 +685,23 @@ mod tests {
         assert_eq!(ob["settings"]["servers"][0]["password"], "pw");
         assert_eq!(ob["streamSettings"]["security"], "tls");
         assert_eq!(ob["streamSettings"]["wsSettings"]["path"], "/ws");
+    }
+
+    #[test]
+    fn veil_share_links_convert_to_dial_profiles() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        for uri in [
+            "tuic://9205c503-358f-4d8d-a081-20c98eddf64a:p%3Ass@example.org:443?alpn=h3".to_string(),
+            "anytls://p%40ss@example.org:443?sni=example.org".to_string(),
+            format!("wg://{key}@example.org:51820?publickey={key}&reserved=1,2,3"),
+            format!("wireguard://example.org:51820?secretkey={key}&public_key={key}"),
+            "tg://socks?server=example.org&port=1080&user=a&pass=b".to_string(),
+        ] {
+            let profiles = crate::parse_subscription_dial(&uri).unwrap();
+            assert!(profiles[0].main_outbound().is_some());
+        }
+        assert!(parse("tg://proxy?server=example.org&port=443").is_empty());
+        assert!(parse("tg://socks?server=example.org&port=0").is_empty());
     }
 
     #[test]

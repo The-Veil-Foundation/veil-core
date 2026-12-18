@@ -23,6 +23,7 @@ plugins = ["rv-core/plugins"]
 [dependencies]
 rv-config = { path = "../rv-config" }
 rv-core = { path = "../rv-core" }
+rv-rules = { path = "../rv-rules" }
 rv-host = { path = "../rv-host" }
 rv-net = { path = "../rv-net" }
 rv-stats = { path = "../rv-stats" }

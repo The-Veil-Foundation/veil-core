@@ -96,6 +96,25 @@ pub(crate) fn parse_response_header(buf: &[u8]) -> io::Result<Option<usize>> {
     Ok((buf.len() >= n).then_some(n))
 }
 
+fn response_payload<'a>(pending: &mut Option<Vec<u8>>, data: &'a [u8]) -> io::Result<&'a [u8]> {
+    let Some(header) = pending else { return Ok(data) };
+    let previous = header.len();
+    let consumed = if previous == 0 {
+        let Some(n) = parse_response_header(data)? else {
+            header.extend_from_slice(data);
+            return Ok(&[]);
+        };
+        n
+    } else {
+        const MAX_HEADER: usize = 2 + u8::MAX as usize;
+        header.extend_from_slice(&data[..data.len().min(MAX_HEADER - previous)]);
+        let Some(n) = parse_response_header(header)? else { return Ok(&[]) };
+        n - previous
+    };
+    *pending = None;
+    Ok(&data[consumed..])
+}
+
 #[cfg(kani)]
 #[path = "proofs/lib.rs"]
 mod proofs;
@@ -150,5 +169,26 @@ mod tests {
         assert_eq!(parse_response_header(&[0, 2, 9]).unwrap(), None);
         assert_eq!(parse_response_header(&[0, 2, 9, 9, 7]).unwrap(), Some(4));
         assert!(parse_response_header(&[1, 0]).is_err());
+    }
+
+    #[test]
+    fn response_payload_handles_every_header_split() {
+        for size in [0, 1, 255] {
+            let mut wire = vec![0, size];
+            wire.extend(vec![1; size as usize]);
+            let header_len = wire.len();
+            wire.extend([42; 8192]);
+            for split in 0..=header_len {
+                let mut pending = Some(Vec::new());
+                assert!(response_payload(&mut pending, &wire[..split]).unwrap().is_empty());
+                let payload = response_payload(&mut pending, &wire[split..]).unwrap();
+                assert!(pending.is_none());
+                assert_eq!(payload, &wire[header_len..]);
+                assert_eq!(payload.as_ptr(), wire[header_len..].as_ptr());
+            }
+        }
+        let mut pending = Some(Vec::new());
+        assert!(response_payload(&mut pending, &[1]).unwrap().is_empty());
+        assert_eq!(response_payload(&mut pending, &[0]).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

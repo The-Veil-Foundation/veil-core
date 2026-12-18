@@ -77,7 +77,8 @@ impl PluginOutbound {
         Ok(Self {
             ctx: Rc::new(Ctx {
                 perms: plugin.permissions(),
-                user_hosts: plugin.manifest.hosts_in(&norm),
+                user_hosts: plugin.manifest.hosts_in(settings.as_object().unwrap_or(&serde_json::Map::new())),
+                default_hosts: plugin.manifest.hosts_in(&norm),
                 plugin,
                 settings: s.to_string().into_bytes(),
                 server,
@@ -123,7 +124,8 @@ impl PluginOutbound {
         Ok(Self {
             ctx: Rc::new(Ctx {
                 perms: plugin.permissions(),
-                user_hosts: plugin.manifest.hosts_in(&norm),
+                user_hosts: plugin.manifest.hosts_in(ob.stream.plugin_settings.as_object().unwrap_or(&serde_json::Map::new())),
+                default_hosts: plugin.manifest.hosts_in(&norm),
                 plugin,
                 settings: s.to_string().into_bytes(),
                 server: Some((address.to_string(), port)),
@@ -278,6 +280,9 @@ impl PluginOutbound {
         impl Drop for Session {
             fn drop(&mut self) {
                 self.0.apps.set(self.0.apps.get().saturating_sub(1));
+                if self.0.apps.get() == 0 {
+                    self.0.wake.notify_one();
+                }
                 if self.0.table.borrow_mut().remove(self.1).is_some() {
                     self.0.push(ev::CLOSED, self.1, 0);
                 }
@@ -286,7 +291,9 @@ impl PluginOutbound {
         inst.shared.apps.set(inst.shared.apps.get() + 1);
         let _session = Session(inst.shared.clone(), h);
         inst.shared.push(ev::OPEN, h, conn::UDP);
-        u.deliver(first.0, &first.1);
+        if u.deliver(first.0, &first.1) {
+            rv_stats::add(rv_stats::Slot::VpnUp, first.1.len() as u64);
+        }
         drop(inst);
         let idle = tokio::time::sleep(crate::UDP_IDLE);
         tokio::pin!(idle);
@@ -295,7 +302,9 @@ impl PluginOutbound {
             tokio::select! {
                 p = rx.recv() => {
                     let Some((dst, data)) = p else { return Ok(()) };
-                    u.deliver(dst, &data);
+                    if u.deliver(dst, &data) {
+                        rv_stats::add(rv_stats::Slot::VpnUp, data.len() as u64);
+                    }
                     crate::udp_touch(&mut last, idle.as_mut(), crate::UDP_IDLE);
                 }
                 _ = u.notify.notified() => {
@@ -309,7 +318,13 @@ impl PluginOutbound {
                     }
                     crate::udp_touch(&mut last, idle.as_mut(), crate::UDP_IDLE);
                 }
-                _ = &mut idle => return Ok(()),
+                _ = &mut idle => {
+                    let deadline = last + crate::UDP_IDLE;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                    idle.as_mut().reset(deadline);
+                }
             }
         }
     }
@@ -331,6 +346,9 @@ impl DgramLink {
 impl Drop for DgramLink {
     fn drop(&mut self) {
         self.shared.apps.set(self.shared.apps.get().saturating_sub(1));
+        if self.shared.apps.get() == 0 {
+            self.shared.wake.notify_one();
+        }
         if self.shared.table.borrow_mut().remove(self.id).is_some() {
             self.shared.push(ev::CLOSED, self.id, 0);
         }

@@ -1,3 +1,6 @@
+mod batch;
+pub use batch::{Batch, prepare};
+
 use std::time::{Duration, Instant};
 
 use rv_config::Profile;
@@ -6,6 +9,38 @@ use rv_vless::Address;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Error, Proxy};
+
+pub struct Cancellation {
+    generation: std::sync::atomic::AtomicU64,
+    changed: tokio::sync::Notify,
+}
+
+impl Cancellation {
+    pub const fn new() -> Self {
+        Self { generation: std::sync::atomic::AtomicU64::new(0), changed: tokio::sync::Notify::const_new() }
+    }
+
+    pub fn ticket(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    pub async fn cancelled(&self, ticket: u64) {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ticket() != ticket {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -579,6 +614,17 @@ pub struct Opts {
 
 pub const CANCELLED: &str = "cancelled";
 
+impl Opts {
+    pub fn for_batch(parallel: usize, timeout_ms: u64, url: &str) -> Self {
+        Self {
+            parallel,
+            timeout: Duration::from_millis(if timeout_ms > 0 { timeout_ms } else { 5000 }),
+            url: ProbeUrl::parse(url).unwrap_or_default(),
+            cancel: None,
+        }
+    }
+}
+
 impl Default for Opts {
     fn default() -> Self {
         Self { parallel: 0, timeout: TIMEOUT, url: ProbeUrl::default(), cancel: None }
@@ -610,26 +656,35 @@ pub async fn ping_stream(
     let n = profiles.len();
     let limit = if opts.parallel == 0 { n.max(1) } else { opts.parallel };
     let gate = std::rc::Rc::new(tokio::sync::Semaphore::new(limit));
-    let shared_key = std::rc::Rc::new(tokio::sync::Semaphore::new(shared_key_limit(limit)));
-    let url = std::rc::Rc::new(opts.url.clone());
+    let url = std::rc::Rc::new(opts.url);
     let cancel = opts.cancel;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(limit.min(n.max(1)));
     let local = tokio::task::LocalSet::new();
-    for (i, p) in profiles.into_iter().enumerate() {
-        let protect = protect.clone();
-        let gate = gate.clone();
-        let shared_key = shared_key.clone();
-        let tx = tx.clone();
-        let url = url.clone();
-        local.spawn_local(async move {
-            let _key = if one_key_for_all(&p) { Some(shared_key.acquire().await) } else { None };
-            let _permit = gate.acquire().await;
-            let r = ping_url(&p, mode, protect, opts.timeout, &url).await.map_err(|e| {
-                tracing::debug!("ping {}: {e}", p.remarks);
-                crate::explain::explain(&e)
+    let (shared, ordinary): (Vec<_>, Vec<_>) = profiles.into_iter().enumerate().partition(|(_, p)| one_key_for_all(p));
+    for (queue, workers) in [(ordinary, limit), (shared, shared_key_limit(limit).min(limit))] {
+        let count = queue.len().min(workers);
+        let queue = std::rc::Rc::new(std::cell::RefCell::new(queue.into_iter()));
+        for _ in 0..count {
+            let queue = queue.clone();
+            let protect = protect.clone();
+            let gate = gate.clone();
+            let tx = tx.clone();
+            let url = url.clone();
+            local.spawn_local(async move {
+                loop {
+                    let Some((i, p)) = queue.borrow_mut().next() else { break };
+                    let permit = gate.acquire().await;
+                    let r = ping_url(&p, mode, protect.clone(), opts.timeout, &url).await.map_err(|e| {
+                        tracing::debug!("ping {}: {e}", p.remarks);
+                        crate::explain::explain(&e)
+                    });
+                    drop(permit);
+                    if tx.send((i, r)).await.is_err() {
+                        break;
+                    }
+                }
             });
-            let _ = tx.send((i, r));
-        });
+        }
     }
     drop(tx);
     local
@@ -931,10 +986,43 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_wakes_all_waiters_without_cancelling_the_next_batch() {
+        let signal = Cancellation::new();
+        let ticket = signal.ticket();
+        let both = async {
+            tokio::join!(signal.cancelled(ticket), signal.cancelled(ticket));
+        };
+        tokio::pin!(both);
+        tokio::select! {
+            biased;
+            () = &mut both => panic!("cancelled before the signal"),
+            () = std::future::ready(()) => {}
+        }
+        signal.cancel();
+        let next = signal.ticket();
+        let bound = Duration::from_millis(10);
+        tokio::time::timeout(bound, both).await.unwrap();
+        assert!(tokio::time::timeout(bound, signal.cancelled(next)).await.is_err());
+        signal.cancel();
+        tokio::time::timeout(bound, signal.cancelled(next)).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_before_dispatch_preserves_new_requests() {
+        let signal = Cancellation::new();
+        let queued = signal.ticket();
+        signal.cancel();
+        let next = signal.ticket();
+        let wait = Duration::from_millis(1);
+        assert!(tokio::time::timeout(wait, signal.cancelled(queued)).await.is_ok());
+        assert!(tokio::time::timeout(wait, signal.cancelled(next)).await.is_err());
+    }
+
     #[tokio::test]
     async fn stream_reports_each_once() {
         let links: String =
-            (0..6).map(|i| format!("vless://9205c503-358f-4d8d-a081-20c98eddf64a@127.0.0.1:1?type=tcp&security=none#p{i}\n")).collect();
+            (0..65).map(|i| format!("vless://9205c503-358f-4d8d-a081-20c98eddf64a@127.0.0.1:1?type=tcp&security=none#p{i}\n")).collect();
         let profiles = rv_config::parse_subscription(&links).unwrap();
         let mut seen = Vec::new();
         let opts = Opts { parallel: 2, timeout: Duration::from_secs(2), ..Default::default() };
@@ -944,8 +1032,8 @@ mod tests {
         })
         .await;
         seen.sort_unstable();
-        assert_eq!(seen, (0..6).collect::<Vec<_>>());
-        assert_eq!(out.len(), 6);
+        assert_eq!(seen, (0..65).collect::<Vec<_>>());
+        assert_eq!(out.len(), 65);
         assert!(out.iter().all(|r| r.as_ref().is_err_and(|e| !e.is_empty())));
     }
 

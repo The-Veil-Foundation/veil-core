@@ -461,6 +461,7 @@ async fn attempt(ip: IpAddr, port: u16, opts: &DialOptions) -> io::Result<TcpStr
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
         Err(e) => {
+            #[cfg(unix)]
             if matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EHOSTUNREACH)) {
                 tracing::warn!(%ip, port, has_protect = opts.protect.is_some(), "tcp connect failed: {e}");
             }
@@ -552,6 +553,12 @@ pub(crate) fn order_ips(ips: &[IpAddr], prioritize_ipv6: bool, interleave: u32) 
 pub fn udp_socket(ipv6: bool, protect: Option<&Protect>) -> io::Result<tokio::net::UdpSocket> {
     let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(target_vendor = "apple")]
+    if socket.send_buffer_size().is_ok_and(|size| size < 65536) {
+        if let Err(e) = socket.set_send_buffer_size(65536) {
+            tracing::debug!(%e, "could not raise UDP datagram limit");
+        }
+    }
     socket.set_nonblocking(true)?;
     if let Some(protect) = protect {
         protect(raw_socket(&socket))?;
@@ -565,6 +572,25 @@ pub fn udp_socket(ipv6: bool, protect: Option<&Protect>) -> io::Result<tokio::ne
 pub fn icmp_allowed() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)).is_ok())
+}
+
+#[cfg(target_vendor = "apple")]
+fn icmp_checksum(bytes: &[u8]) -> u16 {
+    let mut sum: u32 = bytes.chunks(2).map(|pair| u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]) as u32).sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(target_vendor = "apple")]
+fn ipv4_payload(packet: &[u8]) -> Option<&[u8]> {
+    let first = *packet.first()?;
+    let size = usize::from(first & 15) * 4;
+    if first >> 4 != 4 || size < 20 || *packet.get(9)? != 1 {
+        return None;
+    }
+    packet.get(size..)
 }
 
 #[cfg(unix)]
@@ -585,12 +611,25 @@ pub async fn icmp_ping(ip: IpAddr, protect: Option<&Protect>, timeout: Duration)
     pkt.extend_from_slice(&seq.to_be_bytes());
     pkt.extend_from_slice(b"rynet-ping-rynet-ping-rynet-ping");
     let start = std::time::Instant::now();
+    #[cfg(target_vendor = "apple")]
+    if ip.is_ipv4() {
+        let checksum = icmp_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&checksum.to_be_bytes());
+    }
     sock.send(&pkt).await?;
     let mut buf = [0u8; 1500];
     tokio::time::timeout(timeout, async {
         loop {
             let n = sock.recv(&mut buf).await?;
-            if n >= 8 && buf[0] == reply && buf[6..8] == seq.to_be_bytes() {
+            let body = &buf[..n];
+            #[cfg(target_vendor = "apple")]
+            let body = if ip.is_ipv4() {
+                let Some(payload) = ipv4_payload(body) else { continue };
+                payload
+            } else {
+                body
+            };
+            if body.len() >= 8 && body[0] == reply && body[6..8] == seq.to_be_bytes() {
                 return Ok(start.elapsed());
             }
         }
@@ -616,6 +655,15 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn nonblocking_connect_completes_on_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = DialOptions::default();
+        let stream = tokio::time::timeout(Duration::from_secs(2), attempt(addr.ip(), addr.port(), &opts)).await.unwrap().unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
 
     #[test]
     fn huge_interleave_orders_like_a_whole_family() {
@@ -663,6 +711,33 @@ mod tests {
         let ips = dns_answer(&r, 0x1234).unwrap();
         assert_eq!(ips, vec![IpAddr::from([1, 2, 3, 4]), IpAddr::from([5, 6, 7, 8])]);
         assert!(dns_answer(&r, 0x9999).is_none());
+    }
+
+    #[tokio::test]
+    async fn udp_socket_sends_large_ipv4_datagrams() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = udp_socket(false, None).unwrap();
+        let data = vec![42u8; 60_000];
+        assert_eq!(client.send_to(&data, peer.local_addr().unwrap()).await.unwrap(), data.len());
+        let mut buf = vec![0; 65536];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], data.as_slice());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_echo_packet_handles_ip_options_and_truncation() {
+        let mut frame = vec![0u8; 24];
+        frame[0] = 0x46;
+        frame[9] = 1;
+        frame.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(ipv4_payload(&frame), Some(&frame[24..]));
+        assert_eq!(ipv4_payload(&frame[..23]), None);
+        frame[0] = 0x44;
+        assert_eq!(ipv4_payload(&frame), None);
+        assert_eq!(ipv4_payload(&[]), None);
+        assert_eq!(icmp_checksum(&[8, 0, 0, 0, 0, 0, 0, 1]), 0xf7fe);
+        assert_eq!(icmp_checksum(&[8, 0, 0xf7, 0xfe, 0, 0, 0, 1]), 0);
     }
 
     #[cfg(unix)]

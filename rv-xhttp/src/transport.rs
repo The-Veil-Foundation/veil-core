@@ -274,7 +274,6 @@ struct Conn {
     idle_close: Duration,
     waiting: Cell<usize>,
     starved_since: Cell<Option<Instant>>,
-    _awake: Option<rv_stats::KeepAlive>,
 }
 
 const STARVED: Duration = Duration::from_millis(500);
@@ -492,7 +491,7 @@ impl Transport {
         let mut h2_driver = None;
         let send = if let Some(connect) = &self.h3_connect {
             let (quic, endpoint) = connect().await?;
-            Client::H3(http3::Client::new(quic, endpoint).await?)
+            Client::H3(http3::Client::new(quic, endpoint, self.h3_keepalive).await?)
         } else {
             let io = (self.connect)().await?;
             let io = crate::activity::FrameFlush::new(io, crate::activity::Records::GoHttp2);
@@ -530,7 +529,6 @@ impl Transport {
             idle_close: if self.h3_connect.is_some() { self.h3_idle } else { IDLE_CLOSE },
             waiting: Cell::new(0),
             starved_since: Cell::new(None),
-            _awake: (self.h3_connect.is_some() && self.h3_keepalive).then(rv_stats::KeepAlive::new),
         });
         if let Some((connection, activity)) = h2_driver {
             let dead = dead.clone();

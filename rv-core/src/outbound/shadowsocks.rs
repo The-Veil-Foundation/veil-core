@@ -281,6 +281,7 @@ impl ShadowsocksOutbound {
         codec.plain = self.plain;
         codec.legacy = self.legacy;
         sock.send(&codec.seal(first_dst, &first)?).await?;
+        rv_stats::add(rv_stats::Slot::VpnUp, first.len() as u64);
         let idle = tokio::time::sleep(UDP_IDLE);
         tokio::pin!(idle);
         let mut last = tokio::time::Instant::now();
@@ -289,6 +290,7 @@ impl ShadowsocksOutbound {
                 p = rx.recv() => {
                     let Some((dst, data)) = p else { return Ok(()) };
                     sock.send(&codec.seal(dst, &data)?).await?;
+                    rv_stats::add(rv_stats::Slot::VpnUp, data.len() as u64);
                     crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
                 }
                 r = sock.readable() => {
@@ -1082,6 +1084,8 @@ mod tests {
     #[tokio::test]
     async fn udp_session_gets_big_and_small_datagrams() {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        #[cfg(target_vendor = "apple")]
+        socket2::SockRef::from(&server).set_send_buffer_size(65536).unwrap();
         let port = server.local_addr().unwrap().port();
         let json = format!(
             r#"[{{"remarks": "ss", "outbounds": [{{"tag": "proxy", "protocol": "shadowsocks",

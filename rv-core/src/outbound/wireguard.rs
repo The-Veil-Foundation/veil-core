@@ -619,7 +619,9 @@ impl Client {
             let mut socks = tunnel.sockets.borrow_mut();
             let s = socks.get_mut::<udp::Socket>(handle);
             let ep = IpEndpoint::new(to_smol_ip(dst.ip()), dst.port());
-            let _ = s.send_slice(data, ep);
+            if s.send_slice(data, ep).is_ok() {
+                rv_stats::add(rv_stats::Slot::VpnUp, data.len() as u64);
+            }
             tunnel.poke.notify_one();
         };
 

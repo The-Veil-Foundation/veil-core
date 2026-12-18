@@ -988,6 +988,7 @@ fn ping_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
         let tune = options(st, &st.subs[sub])?;
         let parallel = (st.settings.ping_parallel as usize).min(names.len()).max(1);
         let _ = tx.send(Cmd::Ping {
+            ticket: core::PING_CANCEL.ticket(),
             generation: 0,
             text: c.bodies[sub].clone(),
             names,

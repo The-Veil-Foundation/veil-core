@@ -731,8 +731,14 @@ fn reset_connections_held_by_handlers_still_count_against_the_limit() {
             st.flush(Instant::now(), &mut |_| {}, true);
         }
         assert_eq!(st.conns.len(), 0);
-        assert_eq!(rejected, Some(MAX_CONNS));
+        let full = MEM_FULL / (RX_MIN + TX_CAP);
+        let mid = (MEM_MID - MEM_FULL) / (2 * CAP_MID);
+        let low = (MEM_BUDGET - MEM_MID) / (2 * CAP_LOW);
+        assert_eq!(rejected, Some(MAX_CONNS.min(full + mid + low)));
+        assert_eq!(st.live.get(), held.len());
         held.clear();
+        assert_eq!(st.live.get(), 0);
+        assert_eq!(st.committed.get(), 0);
         let mut p = seg(TCP_SYN, 1000, 0, 64240, &[], &[]);
         p[20..22].copy_from_slice(&999u16.to_be_bytes());
         let parsed = packet::parse(&p).unwrap();

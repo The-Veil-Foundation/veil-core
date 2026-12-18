@@ -14,6 +14,8 @@ use crate::BoxStream;
 
 pub(super) const STREAM_BUF: usize = 256 * 1024;
 pub(super) const DGRAM_QUEUE: usize = 512;
+pub(super) const DGRAM_BYTES: usize = 1 << 20;
+pub(super) const SHARED_DGRAM_BYTES: usize = 16 << 20;
 pub(super) const MAX_HANDLES: usize = 4096;
 
 pub(super) struct Shared {
@@ -24,6 +26,7 @@ pub(super) struct Shared {
     pub apps: Cell<u32>,
     pub tun: RefCell<Option<Rc<super::tun::Stack>>>,
     pub tun_up: tokio::sync::Notify,
+    pub queued: Cell<usize>,
 }
 
 impl Shared {
@@ -36,6 +39,7 @@ impl Shared {
             apps: Cell::new(0),
             tun: RefCell::new(None),
             tun_up: tokio::sync::Notify::new(),
+            queued: Cell::new(0),
         })
     }
 
@@ -560,6 +564,7 @@ pub(super) struct Dgram {
     pub id: Cell<u32>,
     pub op: Op,
     pub rx: RefCell<VecDeque<Vec<u8>>>,
+    bytes: Cell<usize>,
     pub want_read: Cell<bool>,
     pub want_write: Cell<bool>,
     pub sock: RefCell<Option<Rc<tokio::net::UdpSocket>>>,
@@ -569,12 +574,22 @@ pub(super) struct Dgram {
     shared: Weak<Shared>,
 }
 
+impl Drop for Dgram {
+    fn drop(&mut self) {
+        let left = self.bytes.get();
+        if left > 0 && let Some(s) = self.shared.upgrade() {
+            s.queued.set(s.queued.get().saturating_sub(left));
+        }
+    }
+}
+
 impl Dgram {
     pub fn new(shared: &Rc<Shared>) -> Rc<Self> {
         Rc::new(Self {
             id: Cell::new(0),
             op: Op::pending(),
             rx: RefCell::new(VecDeque::new()),
+            bytes: Cell::new(0),
             want_read: Cell::new(false),
             want_write: Cell::new(false),
             sock: RefCell::new(None),
@@ -589,15 +604,26 @@ impl Dgram {
         self.tasks.borrow_mut().push(t);
     }
 
+    fn release(&self, n: usize) {
+        self.bytes.set(self.bytes.get().saturating_sub(n));
+        if let Some(s) = self.shared.upgrade() {
+            s.queued.set(s.queued.get().saturating_sub(n));
+        }
+    }
+
     pub fn done(&self) {
         push(&self.shared, ev::DONE, self.id.get());
     }
 
     pub fn deliver(&self, d: Vec<u8>) {
+        let Some(shared) = self.shared.upgrade() else { return };
+        let n = d.len();
         let mut rx = self.rx.borrow_mut();
-        if rx.len() >= DGRAM_QUEUE {
+        if rx.len() >= DGRAM_QUEUE || self.bytes.get() + n > DGRAM_BYTES || shared.queued.get() + n > SHARED_DGRAM_BYTES {
             return;
         }
+        self.bytes.set(self.bytes.get() + n);
+        shared.queued.set(shared.queued.get() + n);
         rx.push_back(d);
         drop(rx);
         if self.want_read.replace(false) {
@@ -634,6 +660,7 @@ impl Dgram {
             return Err((err::TOO_SMALL, format!("datagram of {} bytes", d.len())));
         }
         let d = rx.pop_front().unwrap();
+        self.release(d.len());
         out[..d.len()].copy_from_slice(&d);
         Ok(d.len())
     }
@@ -858,6 +885,9 @@ impl Drop for AppStream {
         drop(direct);
         if let Some(s) = self.conn.shared.upgrade() {
             s.apps.set(s.apps.get().saturating_sub(1));
+            if s.apps.get() == 0 {
+                s.wake.notify_one();
+            }
             let id = self.conn.id.get();
             let gone = s.table.borrow_mut().remove(id).is_some();
             if gone {
@@ -977,10 +1007,10 @@ impl AppUdp {
         })
     }
 
-    pub fn deliver(&self, dst: SocketAddr, data: &[u8]) {
+    pub fn deliver(&self, dst: SocketAddr, data: &[u8]) -> bool {
         let mut rx = self.rx.borrow_mut();
         if rx.len() >= DGRAM_QUEUE {
-            return;
+            return false;
         }
         let mut d = Vec::with_capacity(19 + data.len());
         put_socket_addr(&mut d, dst);
@@ -990,6 +1020,7 @@ impl AppUdp {
         if self.want_read.replace(false) {
             push(&self.shared, ev::READABLE, self.id.get());
         }
+        true
     }
 
     pub fn recv(&self, out: &mut [u8]) -> Result<usize, (i32, String)> {

@@ -67,11 +67,23 @@ impl Profile {
             o.tag = renamed.clone();
         }
         if let Some(r) = p.routing.as_mut().and_then(Value::as_object_mut) {
-            r.remove("balancers");
+            let holds = |b: &Value| {
+                b.get("selector").and_then(Value::as_array).is_some_and(|s| s.iter().filter_map(Value::as_str).any(|s| tag.starts_with(s)))
+            };
+            let all: Vec<Value> = r.remove("balancers").and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            let mine: Vec<String> = all.iter().filter(|b| holds(b)).filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned)).collect();
+            let rest: Vec<Value> = all.into_iter().filter(|b| !holds(b)).collect();
+            if !rest.is_empty() {
+                r.insert("balancers".into(), Value::Array(rest));
+            }
             for rule in r.get_mut("rules").and_then(Value::as_array_mut).into_iter().flatten() {
                 let Some(rule) = rule.as_object_mut() else { continue };
-                if rule.remove("balancerTag").is_some() {
-                    rule.insert("outboundTag".into(), Value::String(tag.to_string()));
+                let balancer = rule.get("balancerTag").and_then(Value::as_str).map(str::to_owned);
+                if let Some(b) = balancer {
+                    if mine.is_empty() || mine.contains(&b) {
+                        rule.remove("balancerTag");
+                        rule.insert("outboundTag".into(), Value::String(tag.to_string()));
+                    }
                 } else if tag != "proxy" && rule.get("outboundTag").and_then(Value::as_str) == Some("proxy") {
                     rule.insert("outboundTag".into(), Value::String(renamed.clone()));
                 }
@@ -842,6 +854,37 @@ fn convert_outbound(v: Value) -> Outbound {
     }
 }
 
+fn has_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn value_has_control(v: &Value) -> bool {
+    match v {
+        Value::String(s) => has_control(s),
+        Value::Array(a) => a.iter().any(value_has_control),
+        Value::Object(o) => o.iter().any(|(k, v)| has_control(k) || value_has_control(v)),
+        _ => false,
+    }
+}
+
+fn stream_has_control(s: &StreamSettings) -> bool {
+    let pairs = |h: &[(String, String)]| h.iter().any(|(k, v)| has_control(k) || has_control(v));
+    let net = match &s.network {
+        Network::Ws(w) => has_control(&w.path) || has_control(&w.host) || pairs(&w.headers),
+        Network::HttpUpgrade(u) => has_control(&u.path) || has_control(&u.host) || pairs(&u.headers),
+        Network::Grpc(g) => has_control(&g.service_name) || has_control(&g.authority) || has_control(&g.user_agent),
+        Network::Xhttp(v) => value_has_control(v),
+        _ => false,
+    };
+    let header = s.http_header.as_ref().is_some_and(|h| {
+        has_control(&h.request_version)
+            || has_control(&h.method)
+            || h.paths.iter().any(|p| has_control(p))
+            || h.request_headers.iter().any(|(k, v)| has_control(k) || v.iter().any(|x| has_control(x)))
+    });
+    net || header
+}
+
 fn try_outbound(v: Value) -> Result<Outbound, String> {
     let mut o: raw::Outbound = serde_json::from_value(v).map_err(|e| e.to_string())?;
     o.protocol.make_ascii_lowercase();
@@ -849,6 +892,9 @@ fn try_outbound(v: Value) -> Result<Outbound, String> {
     let mut raw_stream = o.stream_settings.unwrap_or_default();
     let hysteria_stream = raw_stream.hysteria_settings.take();
     let mut stream = convert_stream(raw_stream, hysteria_stream.as_ref())?;
+    if stream_has_control(&stream) {
+        return Err("transport fields contain control characters".into());
+    }
     if let Some(ps) = o.proxy_settings.filter(|p| !p.tag.is_empty()) {
         if !ps.transport_layer {
             stream = StreamSettings::default();

@@ -675,7 +675,13 @@ pub(super) async fn udp_session(
                 reply(src, &d);
                 crate::udp_touch(&mut last, idle.as_mut(), crate::UDP_IDLE);
             }
-            _ = &mut idle => return Ok(()),
+            _ = &mut idle => {
+                let deadline = last + crate::UDP_IDLE;
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(());
+                }
+                idle.as_mut().reset(deadline);
+            }
         }
     }
 }
@@ -701,6 +707,7 @@ mod tests {
                 grants: Default::default(),
                 diag: Default::default(),
                 kv: Default::default(),
+                routes: std::sync::Mutex::new(None),
                 dir: None,
             });
             let ctx = Rc::new(Ctx::offline(plugin));

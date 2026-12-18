@@ -110,30 +110,43 @@ pub fn parse_udp(b: &[u8]) -> Option<UdpMessage<'_>> {
     Some(UdpMessage { session, packet, frag, frags, addr, data: &b[i + alen as usize..] })
 }
 
-pub fn udp_datagrams(session: u32, addr: &str, data: &[u8], max: usize) -> Vec<Vec<u8>> {
+#[derive(Default)]
+pub struct UdpDestination {
+    last: Option<std::net::SocketAddr>,
+    text: String,
+}
+
+impl UdpDestination {
+    pub fn format(&mut self, dst: std::net::SocketAddr) -> &str {
+        use std::fmt::Write;
+        if self.last != Some(dst) {
+            self.text.clear();
+            write!(self.text, "{dst}").unwrap();
+            self.last = Some(dst);
+        }
+        &self.text
+    }
+}
+
+pub fn udp_datagrams(session: u32, addr: &str, data: &[u8], max: usize) -> impl ExactSizeIterator<Item = Vec<u8>> {
     let h = UdpMessage::header_len(addr);
-    if h + data.len() <= max {
-        let mut o = Vec::with_capacity(h + data.len());
-        UdpMessage { session, packet: 0, frag: 0, frags: 1, addr, data }.encode(&mut o);
-        return vec![o];
-    }
     let room = max.saturating_sub(h);
-    if room == 0 {
-        return Vec::new();
-    }
-    let count = data.len().div_ceil(room);
-    if count > 255 {
-        return Vec::new();
-    }
-    let packet = (random_u32() % 0xffff) as u16 + 1;
-    data.chunks(room)
-        .enumerate()
-        .map(|(i, c)| {
-            let mut o = Vec::with_capacity(h + c.len());
-            UdpMessage { session, packet, frag: i as u8, frags: count as u8, addr, data: c }.encode(&mut o);
-            o
-        })
-        .collect()
+    let count = if h + data.len() <= max {
+        1
+    } else if room == 0 {
+        0
+    } else {
+        let n = data.len().div_ceil(room);
+        if n <= 255 { n } else { 0 }
+    };
+    let packet = if count > 1 { (random_u32() % 0xffff) as u16 + 1 } else { 0 };
+    (0..count).map(move |i| {
+        let start = i * room;
+        let part = &data[start..(start + room).min(data.len())];
+        let mut o = Vec::with_capacity(h + part.len());
+        UdpMessage { session, packet, frag: i as u8, frags: count as u8, addr, data: part }.encode(&mut o);
+        o
+    })
 }
 
 #[derive(Default)]
@@ -228,9 +241,40 @@ mod tests {
     }
 
     #[test]
+    fn udp_destination_follows_address_and_port_changes() {
+        let mut dst = UdpDestination::default();
+        for addr in ["192.0.2.1:53", "192.0.2.1:53", "192.0.2.1:443", "[2001:db8::1]:443", "192.0.2.1:53"] {
+            let text = dst.format(addr.parse().unwrap());
+            let d = udp_datagrams(1, text, b"x", 1200).next().unwrap();
+            assert_eq!(parse_udp(&d).unwrap().addr, addr);
+        }
+    }
+
+    #[test]
+    fn udp_datagram_limits_and_wire_format() {
+        let addr = "1.2.3.4:53";
+        let h = UdpMessage::header_len(addr);
+        let wire: Vec<_> = udp_datagrams(7, addr, b"abc", h + 3).collect();
+        assert_eq!(wire, [b"\x00\x00\x00\x07\x00\x00\x00\x01\x0a1.2.3.4:53abc"]);
+        assert_eq!(udp_datagrams(7, addr, &[], h).len(), 1);
+        assert_eq!(udp_datagrams(7, addr, &[], h - 1).len(), 0);
+        assert_eq!(udp_datagrams(7, addr, b"x", h).len(), 0);
+        assert_eq!(udp_datagrams(7, addr, &[1; 256], h + 1).len(), 0);
+        let mut packet = None;
+        let fragments = udp_datagrams(7, addr, &[1; 255], h + 1);
+        assert_eq!(fragments.len(), 255);
+        for (i, d) in fragments.enumerate() {
+            let m = parse_udp(&d).unwrap();
+            assert_ne!(m.packet, 0);
+            assert_eq!(m.packet, *packet.get_or_insert(m.packet));
+            assert_eq!((m.frag, m.frags, m.data), (i as u8, 255, &[1][..]));
+        }
+    }
+
+    #[test]
     fn udp_fragments_roundtrip() {
         let data: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
-        let dgs = udp_datagrams(7, "1.2.3.4:53", &data, 1200);
+        let dgs: Vec<_> = udp_datagrams(7, "1.2.3.4:53", &data, 1200).collect();
         assert_eq!(dgs.len(), 3);
         let mut d = Defragger::default();
         let mut out = None;
@@ -240,8 +284,8 @@ mod tests {
             out = d.feed(&m).or(out);
         }
         assert_eq!(out.unwrap(), data);
-        let one = udp_datagrams(1, "[::1]:443", b"x", 1200);
-        let m = parse_udp(&one[0]).unwrap();
+        let one = udp_datagrams(1, "[::1]:443", b"x", 1200).next().unwrap();
+        let m = parse_udp(&one).unwrap();
         assert_eq!((m.addr, m.data, m.frags), ("[::1]:443", &b"x"[..], 1));
     }
 }

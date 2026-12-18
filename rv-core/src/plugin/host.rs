@@ -9,6 +9,7 @@ use super::res::{AppConn, Res, Task};
 
 pub(super) const NAMES: &[&str] = &[
     "log",
+    "routes",
     "now_ms",
     "unix_ms",
     "random",
@@ -52,8 +53,14 @@ fn range(len: usize, ptr: u32, n: u32) -> Option<Range<usize>> {
 }
 
 fn mem<'a>(c: &'a mut Caller<'_, Host>) -> (&'a mut [u8], &'a mut Host) {
-    let m = c.data().memory.expect("memory is set before any call");
-    m.data_and_store_mut(c)
+    if c.data().memory.is_none() {
+        let m = c.get_export("memory").and_then(wasmi::Extern::into_memory);
+        c.data_mut().memory = m;
+    }
+    match c.data().memory {
+        Some(m) => m.data_and_store_mut(c),
+        None => (&mut [], c.data_mut()),
+    }
 }
 
 fn input(c: &mut Caller<'_, Host>, ptr: u32, len: u32) -> Result<Vec<u8>, i32> {
@@ -116,6 +123,18 @@ fn crypto_out(c: &mut Caller<'_, Host>, out: u32, cap: u32, f: impl FnOnce(&mut 
 pub(super) fn linker(engine: &Engine) -> Result<Linker<Host>, wasmi::Error> {
     let mut l = Linker::<Host>::new(engine);
     let m = rv_plugin_abi::IMPORT_MODULE;
+
+    l.func_wrap(m, "routes", |mut c: Caller<'_, Host>, ptr: u32, len: u32| -> i32 {
+        if !c.data().ctx.perms.routes {
+            return err::DENIED;
+        }
+        let Ok(b) = input(&mut c, ptr, len.min(64 * 1024)) else { return err::INVALID };
+        let Ok(list) = serde_json::from_slice::<Vec<String>>(&b) else { return err::INVALID };
+        match c.data().ctx.plugin.set_routes(list) {
+            Ok(()) => 0,
+            Err(_) => err::FAILED,
+        }
+    })?;
 
     l.func_wrap(m, "log", |mut c: Caller<'_, Host>, level: u32, ptr: u32, len: u32| {
         let Ok(b) = input(&mut c, ptr, len.min(4096)) else { return };

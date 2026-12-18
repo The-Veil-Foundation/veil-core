@@ -44,6 +44,7 @@ pub fn servers(id: &str) -> Result<Value, String> {
         settings: s.to_string().into_bytes(),
         server: None,
         user_hosts: Vec::new(),
+        default_hosts: Vec::new(),
         profile: Some(empty_profile()),
         stream_settings: rv_config::StreamSettings::default(),
         transport: None,

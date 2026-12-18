@@ -101,6 +101,7 @@ pub(crate) async fn xudp_session(
     let mut opened = xudp::encode(&mut wbuf, true, &Address::from_ip(first_dst.ip()), first_dst.port(), &gid, &first);
     if opened {
         crate::udp_write(&mut stream, &wbuf).await?;
+        rv_stats::add(rv_stats::Slot::VpnUp, first.len() as u64);
     }
 
     let mut parser = xudp::Parser::default();
@@ -114,17 +115,22 @@ pub(crate) async fn xudp_session(
                 let Some((dst, data)) = pkt else { return Ok(()) };
                 last_dst = dst;
                 wbuf.clear();
+                let mut payload = 0;
                 if xudp::encode(&mut wbuf, !opened, &Address::from_ip(dst.ip()), dst.port(), &gid, &data) {
                     opened = true;
+                    payload += data.len();
                 }
                 if opened {
                     crate::udp_drain(rx, &mut wbuf, |w, dst, data| {
                         last_dst = dst;
-                        xudp::encode(w, false, &Address::from_ip(dst.ip()), dst.port(), &gid, data);
+                        if xudp::encode(w, false, &Address::from_ip(dst.ip()), dst.port(), &gid, data) {
+                            payload += data.len();
+                        }
                     });
                 }
                 if !wbuf.is_empty() {
                     crate::udp_write(&mut stream, &wbuf).await?;
+                    rv_stats::add(rv_stats::Slot::VpnUp, payload as u64);
                 }
                 crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
             }

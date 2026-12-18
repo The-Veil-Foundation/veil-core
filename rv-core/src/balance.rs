@@ -54,6 +54,7 @@ pub(crate) enum Strategy {
     RoundRobin,
     LeastPing,
     LeastLoad(Value),
+    Fallback,
 }
 impl Strategy {
     pub fn parse(v: &Value) -> Result<Self, String> {
@@ -62,15 +63,17 @@ impl Strategy {
             "roundrobin" => Ok(Self::RoundRobin),
             "leastping" => Ok(Self::LeastPing),
             "leastload" => Ok(Self::LeastLoad(v.get("settings").cloned().unwrap_or(Value::Null))),
+            "fallback" => Ok(Self::Fallback),
             t => Err(format!("balancer: unknown strategy {t}")),
         }
     }
     pub fn measured(&self) -> bool {
-        matches!(self, Self::LeastPing | Self::LeastLoad(_))
+        matches!(self, Self::LeastPing | Self::LeastLoad(_) | Self::Fallback)
     }
     pub fn select(&self, nodes: &[(&str, Health)]) -> Vec<usize> {
         match self {
             Self::Random | Self::RoundRobin => (0..nodes.len()).collect(),
+            Self::Fallback => nodes.iter().position(|(_, h)| h.alive && h.fresh()).map(|i| vec![i]).unwrap_or_default(),
             Self::LeastPing => nodes
                 .iter()
                 .enumerate()

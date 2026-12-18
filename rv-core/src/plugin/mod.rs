@@ -167,6 +167,7 @@ pub struct Plugin {
     grants: RwLock<Grants>,
     pub diag: Diag,
     kv: Mutex<Option<Map<String, Value>>>,
+    routes: Mutex<Option<Vec<String>>>,
     dir: Option<PathBuf>,
 }
 
@@ -186,6 +187,7 @@ impl Plugin {
         p.net_any &= !no("net_any");
         p.net_lan &= !no("net_lan");
         p.keepalive &= !no("keepalive");
+        p.routes &= !no("routes");
         if no("memory") {
             p.memory_mb = p.memory_mb.min(manifest::MEMORY_SAFE_MB);
         }
@@ -193,6 +195,35 @@ impl Plugin {
             p.storage = false;
         }
         p
+    }
+
+    fn routes_path(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(format!("{}.routes.json", self.manifest.id)))
+    }
+
+    pub fn routes(&self) -> Vec<String> {
+        if !self.permissions().routes {
+            return Vec::new();
+        }
+        let mut g = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            let saved = self
+                .routes_path()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+                .unwrap_or_default();
+            *g = Some(saved.into_iter().filter_map(|r| cidr(&r)).take(MAX_ROUTES).collect());
+        }
+        g.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn set_routes(&self, list: Vec<String>) -> Result<(), String> {
+        let list: Vec<String> = list.into_iter().filter_map(|r| cidr(&r)).take(MAX_ROUTES).collect();
+        if let Some(p) = self.routes_path() {
+            write_private(&p, serde_json::to_string(&list).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        *self.routes.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
+        Ok(())
     }
 
     fn kv_path(&self) -> Option<PathBuf> {
@@ -353,6 +384,7 @@ fn open_plugin(dir: &Path, path: &Path) -> Result<Arc<Plugin>, String> {
         grants: RwLock::new(grants),
         diag: Diag { stats: Some(stats), file: Some(log), ..Default::default() },
         kv: Mutex::new(None),
+        routes: Mutex::new(None),
         dir: Some(dir.to_path_buf()),
     }))
 }
@@ -432,6 +464,22 @@ fn registry() -> std::sync::RwLockReadGuard<'static, Registry> {
 
 fn registry_mut() -> std::sync::RwLockWriteGuard<'static, Registry> {
     REGISTRY.write().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) const MAX_ROUTES: usize = 256;
+
+pub(crate) fn cidr(s: &str) -> Option<String> {
+    let (ip, len) = s.trim().split_once('/').map(|(a, b)| (a, Some(b))).unwrap_or((s.trim(), None));
+    let ip: std::net::IpAddr = ip.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let len: u8 = match len {
+        Some(l) => l.parse().ok().filter(|l| *l <= max)?,
+        None => max,
+    };
+    if len == 0 {
+        return None;
+    }
+    Some(format!("{ip}/{len}"))
 }
 
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -558,7 +606,11 @@ pub fn install(file: &[u8], denied: Vec<String>) -> Result<Value, String> {
         .map(|p| p.manifest.name.clone());
     let old = by_id(&m.id);
     let mut grants = old.as_ref().map(|o| o.grants()).unwrap_or(Grants { enabled: clash.is_none(), ..Default::default() });
-    grants.denied = denied;
+    for d in denied {
+        if !grants.denied.contains(&d) {
+            grants.denied.push(d);
+        }
+    }
     write_private(&dir.join(format!("{}.wasm", m.id)), bytes).map_err(|e| e.to_string())?;
     let log = dir.join(format!("{}.log", m.id));
     let stats = dir.join(format!("{}.stats.json", m.id));
@@ -571,6 +623,7 @@ pub fn install(file: &[u8], denied: Vec<String>) -> Result<Value, String> {
         grants: RwLock::new(grants),
         diag: Diag { stats: Some(stats), file: Some(log), ..Default::default() },
         kv: Mutex::new(None),
+        routes: Mutex::new(None),
         dir: Some(dir),
     });
     let dir = p.dir.clone().unwrap_or_default();
@@ -712,6 +765,7 @@ pub(crate) struct Ctx {
     pub settings: Vec<u8>,
     pub server: Option<(String, u16)>,
     pub user_hosts: Vec<String>,
+    pub default_hosts: Vec<String>,
     pub profile: Option<rv_config::Profile>,
     pub stream_settings: rv_config::StreamSettings,
     pub transport: Option<crate::transport::Stream>,
@@ -727,6 +781,7 @@ impl Ctx {
             settings: b"{}".to_vec(),
             server: None,
             user_hosts: Vec::new(),
+            default_hosts: Vec::new(),
             profile: None,
             stream_settings: rv_config::StreamSettings::default(),
             transport: None,

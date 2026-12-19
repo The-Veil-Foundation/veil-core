@@ -532,7 +532,41 @@ async fn status_expected<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
         let status = String::from_utf8_lossy(&buf[..n.min(12)]).into_owned();
         return Err(Error::Io(std::io::Error::other(format!("unexpected http status `{status}`"))));
     }
-    if !any_status && req.starts_with(b"GET ") {
+    if !any_status && req.starts_with(b"GET ") && !matches!(code, 100..=199 | 204 | 304) {
+        let mut head = buf[..n].to_vec();
+        let mut chunk = [0u8; 512];
+        let mut header_end = None;
+        while header_end.is_none() && head.len() <= 16 * 1024 {
+            if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(i + 4);
+                break;
+            }
+            if let Some(i) = head.windows(2).position(|w| w == b"\n\n") {
+                header_end = Some(i + 2);
+                break;
+            }
+            let m = s.read(&mut chunk).await?;
+            if m == 0 {
+                return Ok(());
+            }
+            head.extend_from_slice(&chunk[..m]);
+        }
+        if let Some(end) = header_end {
+            let headers = String::from_utf8_lossy(&head[..end]);
+            let content_len = headers.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
+            });
+            if let Some(len) = content_len {
+                let already = (head.len() - end) as u64;
+                let rem = len.saturating_sub(already);
+                if rem > 0 {
+                    let mut limited = s.take(rem);
+                    tokio::io::copy(&mut limited, &mut tokio::io::sink()).await?;
+                }
+                return Ok(());
+            }
+        }
         tokio::io::copy(s, &mut tokio::io::sink()).await?;
     }
     Ok(())
@@ -901,6 +935,33 @@ mod tests {
 
     fn head(status: &str, extra: &str) -> Vec<u8> {
         format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}\r\n").into_bytes()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_probe_does_not_wait_for_eof_on_204_or_content_length() {
+        let req = b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n";
+
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let task = tokio::spawn(async move {
+            let mut tmp = [0u8; 256];
+            let _ = server.read(&mut tmp).await;
+            let _ = server.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            std::future::pending::<()>().await;
+        });
+        let r = tokio::time::timeout(Duration::from_millis(200), status_expected(&mut client, req, true, false)).await;
+        task.abort();
+        assert!(matches!(r, Ok(Ok(()))), "204 must finish without waiting for EOF: {r:?}");
+
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let task = tokio::spawn(async move {
+            let mut tmp = [0u8; 256];
+            let _ = server.read(&mut tmp).await;
+            let _ = server.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+            std::future::pending::<()>().await;
+        });
+        let r = tokio::time::timeout(Duration::from_millis(200), status_expected(&mut client, req, false, false)).await;
+        task.abort();
+        assert!(matches!(r, Ok(Ok(()))), "Content-Length GET must finish without waiting for EOF: {r:?}");
     }
 
     #[tokio::test(start_paused = true)]

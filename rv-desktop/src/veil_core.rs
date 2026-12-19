@@ -285,7 +285,7 @@ fn run_command(cfg_path: &str) -> Result<(), String> {
     let cfg: RunConfig = serde_json::from_str(&raw).map_err(|e| format!("parse config: {e}"))?;
 
     let filter = match cfg.log_level.as_str() {
-        "trace" | "debug" => "info,rv=debug",
+        "trace" | "debug" => "info,rv=debug,rv_core=debug,rv_net=debug,rv_tun=debug",
         "warn" | "warning" => "warn",
         "error" => "error",
         _ => "info",
@@ -744,14 +744,54 @@ fn ping_command(cfg_path: &str, command: &str) -> Result<(), String> {
             "countries" => {
                 let countries = rv_core::ping::countries(profiles, protect, opts.parallel, opts.timeout).await;
                 for (id, country) in ids.into_iter().zip(countries) {
-                    println!("{}", json!({"id": id, "country": country}));
+                    let _ = writeln!(stdout, "{}", json!({"id": id, "country": country}));
                 }
+                let _ = stdout.flush();
             }
             "speedtest" => {
-                let report = rv_core::speedtest::run(&profiles[0], protect, &AtomicBool::new(false), |_, _, _| {}, |_, _| {})
-                    .await
-                    .map_err(|e| e.to_string())?;
-                println!("{}", json!({"id": ids[0], "report": report.to_json()}));
+                let id = &ids[0];
+                let mut out_progress = std::io::stdout();
+                let mut out_server = std::io::stdout();
+                let report = rv_core::speedtest::run(
+                    &profiles[0],
+                    protect,
+                    &AtomicBool::new(false),
+                    |phase, value, fraction| {
+                        let phase_name = match phase {
+                            rv_core::speedtest::Phase::Servers => "servers",
+                            rv_core::speedtest::Phase::Ping => "ping",
+                            rv_core::speedtest::Phase::Download => "download",
+                            rv_core::speedtest::Phase::Upload => "upload",
+                        };
+                        let _ = writeln!(
+                            out_progress,
+                            "{}",
+                            json!({
+                                "id": id,
+                                "phase": phase_name,
+                                "value": value,
+                                "fraction": fraction,
+                            })
+                        );
+                        let _ = out_progress.flush();
+                    },
+                    |server, via| {
+                        let _ = writeln!(
+                            out_server,
+                            "{}",
+                            json!({
+                                "id": id,
+                                "server": server.to_json(),
+                                "via": via,
+                            })
+                        );
+                        let _ = out_server.flush();
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let _ = writeln!(stdout, "{}", json!({"id": id, "report": report.to_json()}));
+                let _ = stdout.flush();
             }
             _ => {
                 // A probe is a standalone process. SIGTERM drops the entire batch,

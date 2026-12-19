@@ -765,7 +765,7 @@ const COUNTRY_URL: &str = "https://ipwho.is/?fields=success,country_code";
 
 pub async fn countries(profiles: Vec<Profile>, protect: Option<Protect>, parallel: usize, timeout: Duration) -> Vec<Option<String>> {
     let gate = std::rc::Rc::new(tokio::sync::Semaphore::new(if parallel == 0 { profiles.len().max(1) } else { parallel }));
-    let url = std::rc::Rc::new(ProbeUrl::parse(COUNTRY_URL).unwrap_or_default());
+    let url = std::rc::Rc::new(country_probe_url());
     let local = tokio::task::LocalSet::new();
     let runs: Vec<_> = profiles
         .into_iter()
@@ -795,6 +795,11 @@ pub async fn countries(profiles: Vec<Profile>, protect: Option<Protect>, paralle
         .await
 }
 
+fn country_probe_url() -> ProbeUrl {
+    // parse_one avoids splitting on the comma inside `fields=success,country_code`.
+    ProbeUrl::parse_one(COUNTRY_URL).expect("valid COUNTRY_URL")
+}
+
 async fn fetch(out: &Proxy, url: &ProbeUrl) -> Result<Vec<u8>, Error> {
     let s = Box::pin(out.connect(Address::Domain(url.host.clone()), url.port)).await?;
     let req = format!(
@@ -810,7 +815,12 @@ async fn fetch(out: &Proxy, url: &ProbeUrl) -> Result<Vec<u8>, Error> {
         while buf.len() < 16 * 1024 {
             match s.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(m) => buf.extend_from_slice(&chunk[..m]),
+                Ok(m) => {
+                    buf.extend_from_slice(&chunk[..m]);
+                    if country_code(&buf).is_some() {
+                        break;
+                    }
+                }
                 Err(_) if !buf.is_empty() => break,
                 Err(e) => return Err(e.into()),
             }
@@ -851,6 +861,15 @@ fn country_code(resp: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn country_url_keeps_query_commas() {
+        let url = country_probe_url();
+        assert!(url.https);
+        assert_eq!(url.host, "ipwho.is");
+        assert_eq!(url.port, 443);
+        assert_eq!(url.path, "/?fields=success,country_code");
+    }
 
     #[test]
     fn probe_url_parse() {

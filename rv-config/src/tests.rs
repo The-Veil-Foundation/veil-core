@@ -560,3 +560,40 @@ fn socks_outbound_with_and_without_auth() {
     let ps = parse_subscription(&long).unwrap();
     assert!(matches!(ps[0].outbounds[0].kind, OutboundKind::Unsupported { .. }));
 }
+
+#[test]
+fn yggdrasil_outbound_and_ip_detection() {
+    assert!(is_yggdrasil_ip("200:db8:1::1"));
+    assert!(is_yggdrasil_ip("[300:1234::1]"));
+    assert!(!is_yggdrasil_ip("2001:db8::1"));
+    assert!(!is_yggdrasil_ip("198.51.100.1"));
+
+    let key_hex = "11".repeat(32);
+    let raw = serde_json::json!({
+        "outbounds": [{
+            "tag": "ygg",
+            "protocol": "yggdrasil",
+            "settings": {
+                "peers": ["tls://ygg.example.org:443?key=abcd", "tcp://[2001:db8::1]:1234"],
+                "private_key": key_hex,
+                "mtu": 4096,
+                "password": "secret"
+            }
+        }]
+    })
+    .to_string();
+    let ps = parse_subscription(&raw).unwrap();
+    let OutboundKind::Yggdrasil(y) = &ps[0].outbounds[0].kind else { panic!() };
+    assert_eq!(y.peers.len(), 2);
+    assert_eq!(y.private_key, Some([0x11; 32]));
+    assert_eq!(y.mtu, 4096);
+    assert_eq!(y.password, "secret");
+    assert_eq!(y.first_endpoint(), Some(("ygg.example.org", 443)));
+
+    let bad = serde_json::json!({
+        "outbounds": [{ "tag": "ygg", "protocol": "yggdrasil", "settings": { "peers": ["http://bad.example:80"] } }]
+    })
+    .to_string();
+    let ps = parse_subscription(&bad).unwrap();
+    assert!(matches!(ps[0].outbounds[0].kind, OutboundKind::Unsupported { .. }));
+}

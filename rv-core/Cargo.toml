@@ -42,6 +42,9 @@ ml-dsa = "0.1.1"
 rv-plugin-abi = { path = "../rv-plugin-abi", optional = true }
 wasmi = { version = "2.0.0", default-features = false, features = ["std", "validate", "portable-dispatch"], optional = true }
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
+petrified = { version = "0.1.1", default-features = false, features = ["std", "fast"] }
+yggdrasil-proto = "0.1.0"
+hex = "0.4.3"
 chacha20 = { version = "0.10.2", features = ["xchacha"], optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 

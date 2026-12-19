@@ -41,6 +41,7 @@ fn protocol_name(protocol: &str) -> String {
         "tuic" => "TUIC".into(),
         "hysteria1" => "Hysteria 1".into(),
         "wireguard" => "WireGuard".into(),
+        "yggdrasil" => "Yggdrasil".into(),
         "amneziawg" | "awg" => "AmneziaWG".into(),
         "naive" | "naiveproxy" => "NaiveProxy".into(),
         "socks" => "SOCKS".into(),
@@ -72,6 +73,7 @@ pub fn outbound_kind(ob: &Outbound) -> String {
             return if matches!(ob.stream.security, Security::Tls(_)) { "HTTPS CONNECT" } else { "HTTP CONNECT" }.into();
         }
         OutboundKind::Shadowsocks(s) => return format!("Shadowsocks · {}", s.method),
+        OutboundKind::Yggdrasil(_) => return "Yggdrasil".into(),
         #[cfg(feature = "plugins")]
         OutboundKind::Plugin { protocol, .. } => {
             return match crate::plugin::for_protocol(protocol) {

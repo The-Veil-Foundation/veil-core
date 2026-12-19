@@ -310,7 +310,7 @@ impl Dialer {
     }
 }
 
-fn no_cycle(profile: &Profile, from: &str) -> Result<(), Error> {
+pub(crate) fn no_cycle(profile: &Profile, from: &str) -> Result<(), Error> {
     let mut seen = vec![from.to_string()];
     let mut cur = from.to_string();
     while let Some(next) = profile.outbound(&cur).and_then(|o| o.stream.sockopt.dialer_proxy.clone()) {

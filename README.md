@@ -32,6 +32,7 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 | TUIC v5 (QUIC, BBR/NewReno) | yes | native (fragmented) & QUIC streams |
 | AnyTLS (TLS / REALITY, multiplexed streams) | yes | UoT v2 |
 | WireGuard (Noise_IKpsk2, PSK, `reserved` bytes, embedded `smoltcp`) | yes | yes |
+| Yggdrasil (v0.5 Ironwood, `tcp`/`tls`/`ws`/`wss`/`quic` peers, `200::/7` via `smoltcp`, `dialerProxy`) | yes | yes |
 | SOCKS5 / SOCKS4 / SOCKS4a | yes | UDP ASSOCIATE (SOCKS5) |
 | HTTP / HTTPS proxy | CONNECT (HTTP/1.1) | — |
 

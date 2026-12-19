@@ -9,6 +9,7 @@ pub mod vless;
 pub mod vless_enc;
 pub mod vmess;
 pub mod wireguard;
+pub mod yggdrasil;
 
 use std::io;
 use std::net::SocketAddr;
@@ -34,6 +35,7 @@ pub enum Proxy {
     Tuic(Rc<tuic::Client>),
     AnyTls(Rc<anytls::Client>),
     WireGuard(Rc<wireguard::Client>),
+    Yggdrasil(Rc<yggdrasil::Client>),
     Shadowsocks(shadowsocks::ShadowsocksOutbound),
     #[cfg(feature = "plugins")]
     Plugin(crate::plugin::outbound::PluginOutbound),
@@ -55,9 +57,24 @@ impl Proxy {
                 }
                 Ok(Self::Hysteria(hysteria::Client::new(ob, h, protect)?))
             }
-            OutboundKind::Tuic(t) => Ok(Self::Tuic(tuic::Client::new(ob, t, protect)?)),
+            OutboundKind::Tuic(t) => {
+                if let Some(dp) = &ob.stream.sockopt.dialer_proxy
+                    && profile.outbound(dp).is_some_and(|o| o.kind.is_proxy())
+                {
+                    return Err(Error::Unsupported(format!("tuic via dialerProxy `{dp}`")));
+                }
+                Ok(Self::Tuic(tuic::Client::new(ob, t, protect)?))
+            }
             OutboundKind::AnyTls(a) => Ok(Self::AnyTls(anytls::Client::new(profile, ob, a, protect)?)),
-            OutboundKind::WireGuard(w) => Ok(Self::WireGuard(wireguard::Client::new(ob, w, protect)?)),
+            OutboundKind::WireGuard(w) => {
+                if let Some(dp) = &ob.stream.sockopt.dialer_proxy
+                    && profile.outbound(dp).is_some_and(|o| o.kind.is_proxy())
+                {
+                    return Err(Error::Unsupported(format!("wireguard via dialerProxy `{dp}`")));
+                }
+                Ok(Self::WireGuard(wireguard::Client::new(ob, w, protect)?))
+            }
+            OutboundKind::Yggdrasil(y) => Ok(Self::Yggdrasil(yggdrasil::Client::new(profile, ob, y, protect)?)),
             OutboundKind::Shadowsocks(s) => Ok(Self::Shadowsocks(shadowsocks::ShadowsocksOutbound::new(profile, ob, s, protect)?)),
             #[cfg(feature = "plugins")]
             OutboundKind::Plugin { protocol, settings } => {
@@ -82,6 +99,7 @@ impl Proxy {
             Self::Tuic(t) => t.connect(dest, port).await,
             Self::AnyTls(a) => a.connect(dest, port).await,
             Self::WireGuard(w) => w.connect(dest, port).await,
+            Self::Yggdrasil(y) => y.connect(dest, port).await,
             Self::Shadowsocks(s) => s.connect(dest, port).await,
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.connect(dest, port).await,
@@ -92,7 +110,13 @@ impl Proxy {
         match self {
             Self::Basic(p) => p.udp_allowed(),
             Self::Vless(v) => v.udp_allowed(port),
-            Self::Vmess(_) | Self::Trojan(_) | Self::Hysteria(_) | Self::Tuic(_) | Self::AnyTls(_) | Self::WireGuard(_) => true,
+            Self::Vmess(_)
+            | Self::Trojan(_)
+            | Self::Hysteria(_)
+            | Self::Tuic(_)
+            | Self::AnyTls(_)
+            | Self::WireGuard(_)
+            | Self::Yggdrasil(_) => true,
             Self::Shadowsocks(s) => s.udp_allowed(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.udp_allowed(),
@@ -109,6 +133,7 @@ impl Proxy {
             Self::Tuic(t) => t.reset(),
             Self::AnyTls(a) => a.reset(),
             Self::WireGuard(w) => w.reset(),
+            Self::Yggdrasil(y) => y.reset(),
             Self::Shadowsocks(s) => s.stream().reset(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.reset(),
@@ -146,6 +171,7 @@ impl Proxy {
             Self::Tuic(t) => t.udp_session(first, rx, reply).await,
             Self::AnyTls(a) => a.udp_session(first, rx, reply).await,
             Self::WireGuard(w) => w.udp_session(first, rx, reply).await,
+            Self::Yggdrasil(y) => y.udp_session(first, rx, reply).await,
             Self::Shadowsocks(s) => s.udp_session(first, rx, reply).await,
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.udp_session(first, rx, reply).await,

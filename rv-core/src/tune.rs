@@ -105,7 +105,13 @@ impl Tune {
             pin(profile, server, tag);
             let Some((_, entry_tag)) = entry.as_ref().filter(|(via, _)| *via != server.remarks) else { continue };
             for ob in profile.outbounds[before..].iter_mut().filter(|o| o.kind.is_proxy() && o.stream.sockopt.dialer_proxy.is_none()) {
-                if !matches!(ob.kind, OutboundKind::Hysteria2(_) | OutboundKind::Unsupported { .. }) {
+                if !matches!(
+                    ob.kind,
+                    OutboundKind::Hysteria2(_)
+                        | OutboundKind::Tuic(_)
+                        | OutboundKind::WireGuard(_)
+                        | OutboundKind::Unsupported { .. }
+                ) {
                     ob.stream.sockopt.dialer_proxy = Some(entry_tag.clone());
                     ob.stream.sockopt.dialer_proxy_ip = true;
                 }
@@ -168,6 +174,18 @@ fn chain(profile: &mut Profile, via: &Profile) -> Result<(), String> {
                 ob.kind = OutboundKind::Unsupported {
                     protocol: "hysteria".into(),
                     reason: crate::lang::t("Hysteria нельзя выходом цепочки: это UDP", "Hysteria cannot be a chain exit: it is UDP").into(),
+                };
+            }
+            OutboundKind::Tuic(_) => {
+                ob.kind = OutboundKind::Unsupported {
+                    protocol: "tuic".into(),
+                    reason: crate::lang::t("TUIC нельзя выходом цепочки: это UDP", "TUIC cannot be a chain exit: it is UDP").into(),
+                };
+            }
+            OutboundKind::WireGuard(_) => {
+                ob.kind = OutboundKind::Unsupported {
+                    protocol: "wireguard".into(),
+                    reason: crate::lang::t("WireGuard нельзя выходом цепочки: это UDP", "WireGuard cannot be a chain exit: it is UDP").into(),
                 };
             }
             OutboundKind::Unsupported { .. } => {}

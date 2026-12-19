@@ -119,6 +119,7 @@ pub enum OutboundKind {
     Tuic(Tuic),
     AnyTls(AnyTls),
     WireGuard(WireGuard),
+    Yggdrasil(Yggdrasil),
     Trojan(Trojan),
     Shadowsocks(Shadowsocks),
     Socks(Socks),
@@ -140,6 +141,7 @@ impl OutboundKind {
             | Self::Tuic(_)
             | Self::AnyTls(_)
             | Self::WireGuard(_)
+            | Self::Yggdrasil(_)
             | Self::Trojan(_)
             | Self::Shadowsocks(_)
             | Self::Socks(_)
@@ -158,6 +160,7 @@ impl OutboundKind {
             Self::Tuic(t) => Some((&t.address, t.port)),
             Self::AnyTls(a) => Some((&a.address, a.port)),
             Self::WireGuard(w) => Some((&w.address, w.port)),
+            Self::Yggdrasil(y) => y.first_endpoint(),
             Self::Trojan(t) => Some((&t.address, t.port)),
             Self::Shadowsocks(s) => Some((&s.address, s.port)),
             Self::Socks(s) => Some((&s.server.address, s.server.port)),
@@ -308,6 +311,31 @@ pub struct WireGuard {
     pub local_addresses: Vec<String>,
     pub mtu: usize,
     pub reserved: [u8; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Yggdrasil {
+    pub peers: Vec<String>,
+    pub private_key: Option<[u8; 32]>,
+    pub mtu: usize,
+    pub password: String,
+    first_host: Option<(String, u16)>,
+}
+
+impl Yggdrasil {
+    pub fn first_endpoint(&self) -> Option<(&str, u16)> {
+        self.first_host.as_ref().map(|(h, p)| (h.as_str(), *p))
+    }
+}
+
+/// Returns true if `host` is an Yggdrasil IPv6 literal (`200::/7`: node addresses
+/// in `200::/8` and routed subnets in `300::/8`).
+pub fn is_yggdrasil_ip(host: &str) -> bool {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = clean.parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    (ip.octets()[0] & 0xfe) == 0x02
 }
 
 #[derive(Debug, Clone)]
@@ -814,6 +842,7 @@ pub fn plugin_protocol(name: &str) -> bool {
                 | "tuic"
                 | "anytls"
                 | "wireguard"
+                | "yggdrasil"
                 | "freedom"
                 | "blackhole"
                 | "dns"
@@ -919,6 +948,7 @@ fn try_outbound(v: Value) -> Result<Outbound, String> {
         "tuic" => OutboundKind::Tuic(convert_tuic(&settings)?),
         "anytls" => OutboundKind::AnyTls(convert_anytls(&settings)?),
         "wireguard" => OutboundKind::WireGuard(convert_wireguard(&settings)?),
+        "yggdrasil" => OutboundKind::Yggdrasil(convert_yggdrasil(&settings)?),
         "trojan" => {
             let s: raw::ServerList<raw::TrojanServer> = serde_json::from_value(settings).map_err(|e| e.to_string())?;
             let t = s.servers.into_iter().next().ok_or("trojan: no servers")?;
@@ -1166,6 +1196,115 @@ fn convert_wireguard(settings: &Value) -> Result<WireGuard, String> {
         mtu,
         reserved,
     })
+}
+
+fn decode_yggdrasil_key(s: &str) -> Result<[u8; 32], String> {
+    let trimmed = s.trim();
+    // Accept 64-char hex seed, 128-char hex yggdrasil-go Ed25519 private key (seed || pub), or base64 32 bytes.
+    if (trimmed.len() == 64 || trimmed.len() == 128) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let byte = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+                .map_err(|_| "yggdrasil: invalid hex private_key".to_string())?;
+            out[i] = byte;
+        }
+        return Ok(out);
+    }
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .map_err(|_| "yggdrasil: invalid private_key (expected 64/128 hex or 32-byte base64)".to_string())?;
+    raw.try_into().map_err(|_| "yggdrasil: private_key must be 32 bytes".to_string())
+}
+
+fn parse_yggdrasil_peer_endpoint(uri: &str) -> Result<(String, u16), String> {
+    let trimmed = uri.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| format!("yggdrasil: peer `{trimmed}` missing scheme"))?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "tcp" | "tls" | "ws" | "wss" | "quic") {
+        return Err(format!("yggdrasil: unsupported peer scheme `{scheme}`"));
+    }
+    let without_frag = rest.split('#').next().unwrap_or("");
+    let without_query = without_frag.split('?').next().unwrap_or("");
+    let authority = without_query.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port_str) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (h, tail) = after_open
+            .split_once(']')
+            .ok_or_else(|| format!("yggdrasil: invalid IPv6 host in `{trimmed}`"))?;
+        let p = tail
+            .strip_prefix(':')
+            .ok_or_else(|| format!("yggdrasil: missing port in `{trimmed}`"))?;
+        (h, p)
+    } else {
+        host_port
+            .rsplit_once(':')
+            .ok_or_else(|| format!("yggdrasil: missing port in `{trimmed}`"))?
+    };
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("yggdrasil: invalid port in `{trimmed}`"))?;
+    if host.is_empty() {
+        return Err(format!("yggdrasil: missing host in `{trimmed}`"));
+    }
+    Ok((host.to_string(), port))
+}
+
+fn convert_yggdrasil(settings: &Value) -> Result<Yggdrasil, String> {
+    let peers: Vec<String> = match settings.get("peers") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        Some(Value::String(s)) => s
+            .lines()
+            .flat_map(|line| line.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if peers.is_empty() {
+        return Err("yggdrasil: at least one peer URI is required".into());
+    }
+    let mut first_host = None;
+    for peer in &peers {
+        let ep = parse_yggdrasil_peer_endpoint(peer)?;
+        if first_host.is_none() {
+            first_host = Some(ep);
+        }
+    }
+    let private_key = settings
+        .get("private_key")
+        .or_else(|| settings.get("privateKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(decode_yggdrasil_key)
+        .transpose()?;
+    let mtu = settings
+        .get("mtu")
+        .and_then(Value::as_u64)
+        .unwrap_or(1500)
+        .clamp(1280, 65535) as usize;
+    let password = settings
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if password.len() > 64 {
+        return Err("yggdrasil: password must be at most 64 bytes".into());
+    }
+    Ok(Yggdrasil { peers, private_key, mtu, password, first_host })
 }
 
 fn convert_proxy_server(settings: &Value) -> Result<ProxyServer, String> {

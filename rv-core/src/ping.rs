@@ -198,7 +198,8 @@ async fn ping_outbound(
     timeout: Duration,
     url: &ProbeUrl,
 ) -> Result<u32, Error> {
-    let chained = ob.stream.sockopt.dialer_proxy.as_deref().is_some_and(|d| d != crate::tune::FRAGMENT);
+    let chained = ob.stream.sockopt.dialer_proxy.as_deref().is_some_and(|d| d != crate::tune::FRAGMENT)
+        || matches!(ob.kind, rv_config::OutboundKind::Yggdrasil(_));
     let mode = match mode {
         Mode::Icmp | Mode::Tcp if chained => Mode::Proxy,
         Mode::Tcp if is_udp_only(&ob.kind) => {

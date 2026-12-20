@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -35,7 +36,96 @@ struct RunConfig {
     active: String,
     profiles: HashMap<String, Value>,
     #[serde(default)]
+    shared_outbounds: Vec<Value>,
+    #[serde(default)]
+    shared_balancers: Vec<Value>,
+    #[serde(default)]
     options: Value,
+}
+
+#[derive(Default)]
+struct SharedConfig {
+    outbounds: Vec<Value>,
+    balancers: Vec<Value>,
+}
+
+fn is_structural_outbound(ob: &Value) -> bool {
+    matches!(
+        ob.get("protocol").and_then(Value::as_str),
+        Some("freedom" | "blackhole" | "dns" | "loopback")
+    )
+}
+
+/// Merge top-level `shared_outbounds` and `shared_balancers` into a single
+/// profile without mutating the original or duplicating tags the profile
+/// already defines (e.g. per-profile `chain-entry` / `yggdrasil` helpers).
+fn merge_shared_profile<'a>(profile_val: &'a Value, shared: &SharedConfig) -> Cow<'a, Value> {
+    if shared.outbounds.is_empty() && shared.balancers.is_empty() {
+        return Cow::Borrowed(profile_val);
+    }
+    let Some(base_obj) = profile_val.as_object() else {
+        return Cow::Borrowed(profile_val);
+    };
+    let mut merged = base_obj.clone();
+
+    if !shared.outbounds.is_empty() {
+        let mut outbounds = merged
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let existing_tags: HashSet<String> = outbounds
+            .iter()
+            .filter_map(|o| o.get("tag").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let extra: Vec<Value> = shared
+            .outbounds
+            .iter()
+            .filter(|o| match o.get("tag").and_then(Value::as_str) {
+                Some(tag) => !existing_tags.contains(tag),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if !extra.is_empty() {
+            let mut insert_at = outbounds.len();
+            while insert_at > 0 && is_structural_outbound(&outbounds[insert_at - 1]) {
+                insert_at -= 1;
+            }
+            outbounds.splice(insert_at..insert_at, extra);
+            merged.insert("outbounds".into(), Value::Array(outbounds));
+        }
+    }
+
+    if !shared.balancers.is_empty() {
+        let mut routing = merged
+            .get("routing")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut balancers = routing
+            .get("balancers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let existing_tags: HashSet<String> = balancers
+            .iter()
+            .filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for b in &shared.balancers {
+            let keep = match b.get("tag").and_then(Value::as_str) {
+                Some(tag) => !existing_tags.contains(tag),
+                None => true,
+            };
+            if keep {
+                balancers.push(b.clone());
+            }
+        }
+        routing.insert("balancers".into(), Value::Array(balancers));
+        merged.insert("routing".into(), Value::Object(routing));
+    }
+
+    Cow::Owned(Value::Object(merged))
 }
 
 fn default_log_level() -> String {
@@ -196,13 +286,15 @@ fn build_options(options: &Value, use_tun: bool, system_dns: SystemDns) -> Resul
 
 fn build_engine(
     profile_val: &Value,
+    shared: &SharedConfig,
     options: &Value,
     use_tun: bool,
     geo_dir: &str,
     system_dns: SystemDns,
     spawn_watchers: bool,
 ) -> Result<Rc<Engine>, String> {
-    let raw = serde_json::to_string(profile_val).map_err(|e| e.to_string())?;
+    let effective = merge_shared_profile(profile_val, shared);
+    let raw = serde_json::to_string(effective.as_ref()).map_err(|e| e.to_string())?;
     let profiles = rv_config::parse_subscription(&raw).map_err(|e| e.to_string())?;
     let mut profile = profiles.into_iter().next().ok_or_else(|| "profile JSON contained no valid outbound".to_string())?;
     rv_core::tune::Tune::from_json(&options["tune"])?.apply(&mut profile)?;
@@ -241,9 +333,13 @@ fn validate_run_config(cfg: &RunConfig) -> Result<Vec<String>, String> {
     if !cfg.control.listen.is_empty() && !cfg.control.listen.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback()) {
         return Err("control API must bind loopback".into());
     }
+    let shared = SharedConfig {
+        outbounds: cfg.shared_outbounds.clone(),
+        balancers: cfg.shared_balancers.clone(),
+    };
     let active_val = cfg.profiles.get(&cfg.active).ok_or_else(|| format!("active profile `{}` not found", cfg.active))?;
     let sys_dns = Arc::new(std::sync::Mutex::new(current_system_dns()));
-    let _ = build_engine(active_val, &cfg.options, cfg.tun.enabled, &cfg.geo_dir, sys_dns.clone(), false)?;
+    let _ = build_engine(active_val, &shared, &cfg.options, cfg.tun.enabled, &cfg.geo_dir, sys_dns.clone(), false)?;
     let mut names: Vec<String> = cfg.profiles.keys().cloned().collect();
     names.sort();
     for name in &names {
@@ -251,7 +347,7 @@ fn validate_run_config(cfg: &RunConfig) -> Result<Vec<String>, String> {
             continue;
         }
         let Some(val) = cfg.profiles.get(name) else { continue };
-        build_engine(val, &cfg.options, cfg.tun.enabled, &cfg.geo_dir, sys_dns.clone(), false)
+        build_engine(val, &shared, &cfg.options, cfg.tun.enabled, &cfg.geo_dir, sys_dns.clone(), false)
             .map_err(|e| format!("profile `{name}`: {e}"))?;
     }
     Ok(names)
@@ -273,6 +369,7 @@ struct ControlState {
     handler: Rc<EngineHandler>,
     active: Rc<RefCell<String>>,
     profiles: Rc<HashMap<String, Value>>,
+    shared: Rc<SharedConfig>,
     options: Rc<Value>,
     use_tun: bool,
     geo_dir: Rc<String>,
@@ -317,10 +414,14 @@ fn run_command(cfg_path: &str) -> Result<(), String> {
 
     let mut configured_tun = false;
     let result = local.block_on(&rt, async {
+        let shared = Rc::new(SharedConfig {
+            outbounds: cfg.shared_outbounds,
+            balancers: cfg.shared_balancers,
+        });
         let active_val = cfg.profiles.get(&cfg.active).ok_or_else(|| format!("active profile `{}` not found", cfg.active))?;
         let geo_dir = Rc::new(cfg.geo_dir);
         let system_dns: SystemDns = Arc::new(std::sync::Mutex::new(current_system_dns()));
-        let initial_engine = build_engine(active_val, &cfg.options, cfg.tun.enabled, &geo_dir, system_dns.clone(), true)?;
+        let initial_engine = build_engine(active_val, &shared, &cfg.options, cfg.tun.enabled, &geo_dir, system_dns.clone(), true)?;
         let handler = Rc::new(EngineHandler::new(initial_engine.clone()));
 
         let mut tun_stop: Option<oneshot::Sender<()>> = None;
@@ -367,6 +468,7 @@ fn run_command(cfg_path: &str) -> Result<(), String> {
             handler: handler.clone(),
             active: Rc::new(RefCell::new(cfg.active.clone())),
             profiles: Rc::new(cfg.profiles),
+            shared,
             options: Rc::new(cfg.options),
             use_tun: cfg.tun.enabled,
             geo_dir: geo_dir.clone(),
@@ -557,7 +659,7 @@ async fn handle_control_conn(mut stream: TcpStream, state: &ControlState) -> std
             let Some(prof) = state.profiles.get(target) else {
                 return write_json(&mut stream, "404 Not Found", &json!({ "message": "unknown proxy" })).await;
             };
-            match build_engine(prof, &state.options, state.use_tun, &state.geo_dir, state.system_dns.clone(), true) {
+            match build_engine(prof, &state.shared, &state.options, state.use_tun, &state.geo_dir, state.system_dns.clone(), true) {
                 Ok(new_engine) => {
                     if state.use_tun {
                         tun::direct(new_engine.direct_nets());
@@ -858,5 +960,47 @@ mod tests {
         invalid.profiles.remove("unselected");
         invalid.control.listen = "0.0.0.0:9090".into();
         assert!(validate_run_config(&invalid).is_err());
+    }
+
+    #[test]
+    fn merge_shared_profile_dedupes_tags_and_preserves_primary() {
+        let profile = json!({
+            "outbounds": [
+                { "tag": "proxy", "protocol": "vless" },
+                { "tag": "chain-entry", "protocol": "socks" },
+                { "tag": "direct", "protocol": "freedom" },
+                { "tag": "block", "protocol": "blackhole" }
+            ],
+            "routing": {
+                "rules": [],
+                "balancers": [
+                    { "tag": "balancer", "selector": ["proxy-"] }
+                ]
+            }
+        });
+        let empty = SharedConfig::default();
+        assert!(matches!(merge_shared_profile(&profile, &empty), Cow::Borrowed(_)));
+
+        let shared = SharedConfig {
+            outbounds: vec![
+                json!({ "tag": "srv-a", "protocol": "trojan" }),
+                json!({ "tag": "chain-entry", "protocol": "http" }),
+            ],
+            balancers: vec![
+                json!({ "tag": "grp-1", "selector": ["srv-a"] }),
+                json!({ "tag": "balancer", "selector": ["other"] }),
+            ],
+        };
+        let merged = merge_shared_profile(&profile, &shared);
+        let obs = merged["outbounds"].as_array().unwrap();
+        let tags: Vec<&str> = obs.iter().filter_map(|o| o["tag"].as_str()).collect();
+        assert_eq!(tags, vec!["proxy", "chain-entry", "srv-a", "direct", "block"]);
+        // Profile's own `chain-entry` wins over the shared one.
+        assert_eq!(obs[1]["protocol"], "socks");
+
+        let balancers = merged["routing"]["balancers"].as_array().unwrap();
+        assert_eq!(balancers.len(), 2);
+        assert_eq!(balancers[0]["selector"], json!(["proxy-"]));
+        assert_eq!(balancers[1]["tag"], "grp-1");
     }
 }

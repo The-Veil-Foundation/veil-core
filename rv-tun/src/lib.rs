@@ -829,7 +829,7 @@ async fn run_inner(
     let tun = {
         use std::os::fd::BorrowedFd;
         let owned = unsafe { BorrowedFd::borrow_raw(cfg.fd) }.try_clone_to_owned()?;
-        Rc::new(Tun { fd: AsyncFd::new(owned)?, packets: Rc::new(Packets::default()) })
+        Rc::new(Tun { vnet: vnet(cfg.fd, !system), fd: AsyncFd::new(owned)?, packets: Rc::new(Packets::default()) })
     };
     #[cfg(all(unix, not(target_os = "android")))]
     let tun = Rc::new(match AsyncFd::try_new(unsafe { OwnedFd::from_raw_fd(cfg.fd) }) {

@@ -35,22 +35,40 @@ const LINGER: Duration = Duration::from_secs(60);
 const SLACK: Duration = Duration::from_millis(16);
 const HOLD: Duration = Duration::from_millis(10);
 const HOLD_BYTES: usize = 64 * 1024;
+#[cfg(not(target_os = "ios"))]
 const MAX_CONNS: usize = 8192;
+#[cfg(target_os = "ios")]
+const MAX_CONNS: usize = 1024;
+#[cfg(not(target_os = "ios"))]
 const TX_CAP: usize = 256 * 1024;
+#[cfg(target_os = "ios")]
+const TX_CAP: usize = 128 * 1024;
+#[cfg(not(target_os = "ios"))]
 const RX_MIN: usize = 256 * 1024;
+#[cfg(target_os = "ios")]
+const RX_MIN: usize = 64 * 1024;
+#[cfg(not(target_os = "ios"))]
 const RX_MAX: usize = 1024 * 1024;
+#[cfg(target_os = "ios")]
+const RX_MAX: usize = 256 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MEM_BUDGET: usize = 640 << 20;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MEM_FULL: usize = 256 << 20;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MEM_MID: usize = 448 << 20;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
 const MEM_BUDGET: usize = 256 << 20;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
 const MEM_FULL: usize = 64 << 20;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
 const MEM_MID: usize = 128 << 20;
+#[cfg(target_os = "ios")]
+const MEM_BUDGET: usize = 12 << 20;
+#[cfg(target_os = "ios")]
+const MEM_FULL: usize = 4 << 20;
+#[cfg(target_os = "ios")]
+const MEM_MID: usize = 8 << 20;
 const CAP_MID: usize = 64 * 1024;
 const CAP_LOW: usize = 16 * 1024;
 

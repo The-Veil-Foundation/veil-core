@@ -1,0 +1,4 @@
+module VeilCoreFFI {
+    header "rvcore.h"
+    export *
+}

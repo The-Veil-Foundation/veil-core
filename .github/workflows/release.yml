@@ -68,6 +68,33 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  build-ios:
+    name: Build iOS (VeilCore.xcframework)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install iOS Rust targets
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustc --version
+          cargo --version
+
+      - name: Build VeilCore.xcframework
+        run: ./build-ios.sh target/VeilCore.xcframework
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          (cd target && zip -r -X "$GITHUB_WORKSPACE/dist/veil-core-ios-xcframework.zip" VeilCore.xcframework)
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: dist/
+          if-no-files-found: error
+
   build-linux:
     name: Build Linux (x86_64)
     runs-on: ubuntu-24.04
@@ -114,7 +141,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-macos, build-android, build-linux, build-windows]
+    needs: [build-macos, build-android, build-ios, build-linux, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4

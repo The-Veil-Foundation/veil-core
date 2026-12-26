@@ -45,3 +45,26 @@ jobs:
           name: android-jniLibs
           path: target/jniLibs
           if-no-files-found: error
+
+  build-ios:
+    name: Build iOS (VeilCore.xcframework)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install iOS Rust targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Test rv-ios
+        run: cargo test --locked -p rv-ios
+
+      - name: Build VeilCore.xcframework
+        run: ./build-ios.sh target/VeilCore.xcframework
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcframework
+          path: target/VeilCore.xcframework
+          if-no-files-found: error

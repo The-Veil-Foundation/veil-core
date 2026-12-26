@@ -189,7 +189,7 @@ fn fp(o: &Outbound) -> Option<&str> {
 }
 
 fn server(o: &Outbound) -> Option<String> {
-    o.kind.server().map(|(h, port)| if h.contains(':') { format!("[{h}]:{port}") } else { format!("{h}:{port}") })
+    o.kind.server().map(|(h, port)| format!("{}:{port}", rv_net::host_part(h)))
 }
 
 fn members(p: &Profile) -> Value {
@@ -249,10 +249,6 @@ pub fn details(text: &str, remarks: &str) -> Result<Value, String> {
             groups.push(json!({ "title": title, "rows": rows }));
         }
     };
-    let id = |b: &[u8; 16]| {
-        let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
-    };
 
     let mut conn = Vec::new();
     let proto = match &ob.kind {
@@ -273,7 +269,7 @@ pub fn details(text: &str, remarks: &str) -> Result<Value, String> {
     }
     match &ob.kind {
         OutboundKind::Vless(v) => {
-            conn.push(secret("UUID", id(&v.id)));
+            conn.push(secret("UUID", crate::link::uuid(&v.id)));
             let flow = match v.flow {
                 rv_config::Flow::None => None,
                 rv_config::Flow::Vision => Some("xtls-rprx-vision"),
@@ -288,7 +284,7 @@ pub fn details(text: &str, remarks: &str) -> Result<Value, String> {
             ));
         }
         OutboundKind::Vmess(v) => {
-            conn.push(secret("UUID", id(&v.id)));
+            conn.push(secret("UUID", crate::link::uuid(&v.id)));
             conn.push(mono(t("Шифрование", "Encryption"), v.security.clone()));
         }
         OutboundKind::Socks(rv_config::Socks { server, .. }) | OutboundKind::Http(rv_config::HttpProxy { server }) => {
@@ -317,15 +313,15 @@ pub fn details(text: &str, remarks: &str) -> Result<Value, String> {
     }
     push(t("Соединение", "Connection").into(), conn);
 
+    let mut r = Vec::new();
+    if let Some(s) = sni(ob) {
+        r.push(row("SNI", s.into()));
+    }
+    if let Some(s) = fp(ob) {
+        r.push(row(t("Отпечаток", "Fingerprint"), s.into()));
+    }
     match &ob.stream.security {
         Security::Tls(s) => {
-            let mut r = Vec::new();
-            if !s.server_name.is_empty() {
-                r.push(row("SNI", s.server_name.clone()));
-            }
-            if !s.fingerprint.is_empty() {
-                r.push(row(t("Отпечаток", "Fingerprint"), s.fingerprint.clone()));
-            }
             if !s.alpn.is_empty() {
                 r.push(mono("ALPN", s.alpn.join(", ")));
             }
@@ -342,16 +338,8 @@ pub fn details(text: &str, remarks: &str) -> Result<Value, String> {
         }
         Security::Reality(s) => {
             use base64::Engine;
-            let mut r = Vec::new();
-            if !s.server_name.is_empty() {
-                r.push(row("SNI", s.server_name.clone()));
-            }
-            if !s.fingerprint.is_empty() {
-                r.push(row(t("Отпечаток", "Fingerprint"), s.fingerprint.clone()));
-            }
             r.push(secret(t("Публичный ключ", "Public key"), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.public_key)));
-            let sid: String = s.short_id.iter().map(|x| format!("{x:02x}")).collect::<String>();
-            r.push(mono("Short ID", sid.trim_end_matches("00").to_string()));
+            r.push(mono("Short ID", crate::hex(&s.short_id).trim_end_matches("00").to_string()));
             if !s.spider_x.is_empty() {
                 r.push(mono("SpiderX", s.spider_x.clone()));
             }
@@ -428,6 +416,7 @@ pub fn details(text: &str, remarks: &str) -> Result<Value, String> {
     for m in &ob.stream.finalmask.udp {
         match m {
             UdpMask::Salamander { password, .. } => tr.push(secret("Salamander", password.clone())),
+            UdpMask::Custom(_) => tr.push(row(t("Маска UDP", "UDP mask"), t("свой заголовок", "custom header").into())),
             UdpMask::Other(n) => tr.push(row(t("Маска UDP", "UDP mask"), n.clone())),
         }
     }
@@ -439,6 +428,7 @@ pub fn details(text: &str, remarks: &str) -> Result<Value, String> {
                 };
                 tr.push(row(t("Фрагментация", "Fragmentation"), format!("{} · {} {}", r(&f.lengths), r(&f.delays), t("мс", "ms"))));
             }
+            rv_config::TcpMask::Custom(_) => tr.push(row(t("Маска TCP", "TCP mask"), t("свой заголовок", "custom header").into())),
             rv_config::TcpMask::Other(n) => tr.push(row(t("Маска TCP", "TCP mask"), n.clone())),
         }
     }
@@ -527,7 +517,7 @@ pub fn routing(text: &str, profile: &str, options: &Value) -> Result<Value, Stri
     let geo = if string("geoDir").is_empty() {
         rv_rules::GeoData::default()
     } else {
-        crate::geo::load_dir(std::path::Path::new(string("geoDir")))
+        crate::geodat::load_dat_dir(std::path::Path::new(string("geoDir")), &opts.user_rules, text)
     };
     crate::engine::Engine::inspect(&p, &geo, &opts).map_err(|e| e.to_string())
 }

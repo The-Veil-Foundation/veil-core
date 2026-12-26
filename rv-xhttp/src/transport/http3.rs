@@ -309,13 +309,7 @@ pub(super) struct SendBody {
 }
 impl SendBody {
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.at < self.pending.len() {
-            let n = ready!(Pin::new(&mut self.send).poll_write(cx, &self.pending[self.at..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.at += n;
-        }
+        ready!(rv_net::poll_write_all(&mut self.send, cx, &self.pending, &mut self.at))?;
         self.pending.clear();
         self.at = 0;
         Poll::Ready(Ok(()))

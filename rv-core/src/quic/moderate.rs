@@ -93,7 +93,7 @@ impl Rx {
                     }
                     st.win_bytes += bytes;
                     let el = now.duration_since(st.win_at);
-                    if cfg!(any(target_os = "linux", target_os = "android")) && el >= WINDOW / 2 {
+                    if cfg!(any(target_os = "linux", target_os = "android")) && el >= WINDOW / 2 && !rv_net::pace::active() {
                         let rate = st.win_bytes as f64 / el.as_secs_f64();
                         if (BULK_RATE..FAST_RATE).contains(&rate) {
                             st.enter_timed();
@@ -115,7 +115,7 @@ impl Rx {
                             return Poll::Ready(Ok(n));
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            if st.got < SLOW || st.got > FAST {
+                            if st.got < SLOW || st.got > FAST || rv_net::pace::active() {
                                 st.enter_polled()?;
                                 continue;
                             }
@@ -225,6 +225,45 @@ impl AsyncUdpSocket for Moderated {
     }
 }
 
+pub struct Plain(Arc<Rx>);
+
+impl fmt::Debug for Plain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plain").finish_non_exhaustive()
+    }
+}
+
+impl Plain {
+    pub fn new(sock: std::net::UdpSocket) -> io::Result<Self> {
+        Ok(Plain(Arc::new(Rx::new(sock)?)))
+    }
+}
+
+impl AsyncUdpSocket for Plain {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(Writable::new(self.0.clone()))
+    }
+
+    fn try_send(&self, t: &Transmit) -> io::Result<()> {
+        let to = socket2::SockAddr::from(t.destination);
+        self.0.try_send(|s| s.send_to(t.contents, &to).map(|_| ()))
+    }
+
+    fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+        self.0.poll_recv(cx, |s| {
+            let raw = unsafe { &mut *(&mut bufs[0][..] as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) };
+            let (n, from) = s.recv_from(raw)?;
+            let addr = from.as_socket().ok_or_else(|| io::Error::other("udp: bad peer"))?;
+            meta[0] = RecvMeta { addr, len: n, stride: n, ecn: None, dst_ip: None };
+            Ok((1, n))
+        })
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
 pub(crate) struct Writable {
     rx: Arc<Rx>,
     sleep: Option<Pin<Box<Sleep>>>,
@@ -233,11 +272,6 @@ pub(crate) struct Writable {
 impl Writable {
     pub(crate) fn new(rx: Arc<Rx>) -> Self {
         Writable { rx, sleep: None }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn poll_writable_pinned(mut self, cx: &mut Context) -> Poll<io::Result<()>> {
-        self.rx.poll_writable(cx, &mut self.sleep)
     }
 }
 

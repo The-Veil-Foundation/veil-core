@@ -265,7 +265,6 @@ fn encode_str(val: &[u8], dst: &mut BytesMut) {
 
         let huff_len = position(dst) - (idx + 1);
 
-        // Go hpack сохраняет исходную строку, если Huffman не уменьшает её.
         if huff_len >= val.len() {
             dst.truncate(idx);
             encode_int(val.len(), 7, 0, dst);

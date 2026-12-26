@@ -39,9 +39,9 @@ impl Controller for Switch {
         if self.brutal() { in_flight <= self.window() } else { self.bbr.can_send(in_flight, next_datagram) }
     }
 
-    fn on_sent(&mut self, now: Instant, bytes: u64, pn: u64) {
+    fn on_sent(&mut self, now: Instant, bytes: u64, pn: u64, in_flight: Option<u64>) {
         if !self.brutal() {
-            self.bbr.on_sent(now, bytes, pn);
+            self.bbr.on_sent(now, bytes, pn, in_flight);
         }
     }
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &RttEstimator) {

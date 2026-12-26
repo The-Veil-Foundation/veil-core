@@ -11,7 +11,7 @@ const NETWORK_UDP: u8 = 2;
 
 pub const MAX_PAYLOAD: usize = 8192 - 666;
 
-fn put_addr(out: &mut Vec<u8>, addr: &Address, port: u16) {
+pub fn put_addr(out: &mut Vec<u8>, addr: &Address, port: u16) {
     out.extend_from_slice(&port.to_be_bytes());
     match addr {
         Address::Ipv4(a) => {

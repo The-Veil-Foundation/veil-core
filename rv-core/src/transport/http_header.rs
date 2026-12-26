@@ -59,14 +59,7 @@ impl HeaderStream {
         Self { inner, request: request(cfg), sent: 0, response: Some(Vec::new()), leftover: Vec::new() }
     }
     fn poll_prefix(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.sent < self.request.len() {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.request[self.sent..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.sent += n;
-        }
-        Poll::Ready(Ok(()))
+        rv_net::poll_write_all(&mut self.inner, cx, &self.request, &mut self.sent)
     }
 }
 

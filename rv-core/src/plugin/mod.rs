@@ -1,6 +1,7 @@
 mod crypto;
 mod host;
 mod instance;
+pub(crate) mod live;
 pub mod manifest;
 mod net;
 pub mod outbound;
@@ -304,7 +305,7 @@ fn engine() -> &'static wasmi::Engine {
 }
 
 fn sha256_hex(b: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, b).as_ref().iter().map(|x| format!("{x:02x}")).collect()
+    crate::hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref())
 }
 
 fn load(bytes: &[u8]) -> Result<(Manifest, wasmi::Module), String> {
@@ -374,10 +375,14 @@ fn open_plugin(dir: &Path, path: &Path) -> Result<Arc<Plugin>, String> {
         return Err(format!("{}: file name doesn't match id {}", path.display(), m.id));
     }
     let grants = read_grants(dir, &m.id);
+    Ok(installed(dir, m, module, &bytes, grants))
+}
+
+fn installed(dir: &Path, m: Manifest, module: wasmi::Module, bytes: &[u8], grants: Grants) -> Arc<Plugin> {
     let log = dir.join(format!("{}.log", m.id));
     let stats = dir.join(format!("{}.stats.json", m.id));
-    Ok(Arc::new(Plugin {
-        sha256: sha256_hex(&bytes),
+    Arc::new(Plugin {
+        sha256: sha256_hex(bytes),
         size: bytes.len(),
         manifest: m,
         module,
@@ -386,7 +391,7 @@ fn open_plugin(dir: &Path, path: &Path) -> Result<Arc<Plugin>, String> {
         kv: Mutex::new(None),
         routes: Mutex::new(None),
         dir: Some(dir.to_path_buf()),
-    }))
+    })
 }
 
 fn rescan(force: bool) -> Vec<String> {
@@ -612,21 +617,8 @@ pub fn install(file: &[u8], denied: Vec<String>) -> Result<Value, String> {
         }
     }
     write_private(&dir.join(format!("{}.wasm", m.id)), bytes).map_err(|e| e.to_string())?;
-    let log = dir.join(format!("{}.log", m.id));
-    let stats = dir.join(format!("{}.stats.json", m.id));
     write_grants(&dir, &m.id, &grants)?;
-    let p = Arc::new(Plugin {
-        sha256: sha256_hex(bytes),
-        size: bytes.len(),
-        manifest: m,
-        module,
-        grants: RwLock::new(grants),
-        diag: Diag { stats: Some(stats), file: Some(log), ..Default::default() },
-        kv: Mutex::new(None),
-        routes: Mutex::new(None),
-        dir: Some(dir),
-    });
-    let dir = p.dir.clone().unwrap_or_default();
+    let p = installed(&dir, m, module, bytes, grants);
     let mut r = registry_mut();
     r.plugins.retain(|x| x.manifest.id != p.manifest.id);
     r.plugins.push(p.clone());

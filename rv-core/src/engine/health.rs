@@ -19,8 +19,10 @@ impl Engine {
     pub(super) fn note_proxy_at(&self, ok: bool, now: Instant) {
         if ok {
             self.reset_failure_window();
+            self.note_recovery();
             return;
         }
+        self.recovering.set(self.recovering.get().map(|_| 0));
         let n = self.fail_streak.get() + 1;
         self.fail_streak.set(n);
         let since = self.fail_since.get().unwrap_or(now);
@@ -30,9 +32,23 @@ impl Engine {
         if due {
             self.fail_signaled.set(n);
             tracing::info!(target: "rv::core", "server failing: {n} connections in a row over {}s", now.duration_since(since).as_secs());
+            self.recovering.set(Some(0));
             if let Some(f) = &self.on_failing {
-                f();
+                f(true);
             }
+        }
+    }
+
+    fn note_recovery(&self) {
+        let Some(good) = self.recovering.get().map(|n| n + 1) else { return };
+        if good < RECOVERED_STREAK {
+            self.recovering.set(Some(good));
+            return;
+        }
+        self.recovering.set(None);
+        tracing::info!(target: "rv::core", "server answers again");
+        if let Some(f) = &self.on_failing {
+            f(false);
         }
     }
 
@@ -98,7 +114,11 @@ impl Engine {
         if let Some(c) = pending {
             c.set(Some(p.clone()));
         }
-        let r = p.connect(dest, port).await;
+        let r = tokio::select! {
+            biased;
+            () = self.cancel_setup.notified() => Err(Error::Io(io::Error::new(io::ErrorKind::NetworkDown, crate::pipe::NETWORK_CHANGED))),
+            r = p.connect(dest, port) => r,
+        };
         if let Some(c) = pending {
             c.set(None);
         }
@@ -199,12 +219,12 @@ impl Engine {
         tokio::time::sleep(hold).await;
     }
 
-    pub(super) fn note_refused(&self, key: &str, refused: bool) {
+    pub(super) fn note_refused(&self, key: &str, strikes: Option<u8>) {
         let mut m = self.refused.borrow_mut();
-        if !refused {
+        let Some(strikes) = strikes else {
             m.remove(key);
             return;
-        }
+        };
         let now = Instant::now();
         if !self.proxy_alive.get().is_some_and(|t| now - t < PROXY_ALIVE) {
             return;
@@ -217,7 +237,7 @@ impl Engine {
         }
         let r = m.entry(key.to_string()).or_insert(Refused { strikes: 0, until: None, ttl: REFUSED_TTL });
         r.strikes += 1;
-        if r.strikes >= REFUSED_STRIKES {
+        if r.strikes >= strikes {
             match r.until {
                 Some(u) if now < u => {}
                 Some(_) => {
@@ -226,7 +246,7 @@ impl Engine {
                 }
                 None => r.until = Some(now + r.ttl),
             }
-            r.strikes = REFUSED_STRIKES - 1;
+            r.strikes = strikes - 1;
         }
     }
 

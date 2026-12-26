@@ -341,15 +341,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(tls: TlsStream<S>, cfg: &ClientC
         let mut paths = vec![o.path.clone()];
         let mut budget = LIMIT;
         if tls.alpn() == Some(b"h2") {
-            let (send, conn) = h2::client::Builder::new()
-                .enable_push(false)
-                .initial_window_size(4 << 20)
-                .initial_connection_window_size((1 << 30) + 65535)
-                .max_frame_size(1 << 20)
-                .max_header_list_size(10 << 20)
-                .handshake::<_, bytes::Bytes>(tls)
-                .await
-                .map_err(io::Error::other)?;
+            let (send, conn) = crate::go_http2().handshake::<_, bytes::Bytes>(tls).await.map_err(io::Error::other)?;
             let crawl = async {
                 for n in 0..o.requests {
                     let path = pick_path(&paths, n);

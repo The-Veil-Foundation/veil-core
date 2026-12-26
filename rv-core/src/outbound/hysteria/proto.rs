@@ -1,4 +1,5 @@
 use ring::rand::{SecureRandom, SystemRandom};
+pub use rv_xhttp::h3::{get_varint, put_varint};
 
 pub const FRAME_TCP_REQUEST: u64 = 0x401;
 const PAD_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -15,28 +16,6 @@ pub fn padding(min: usize, max: usize) -> Vec<u8> {
     let _ = SystemRandom::new().fill(&mut b);
     b.iter_mut().for_each(|x| *x = PAD_CHARS[*x as usize % PAD_CHARS.len()]);
     b
-}
-
-pub fn put_varint(o: &mut Vec<u8>, v: u64) {
-    match v {
-        0..=63 => o.push(v as u8),
-        64..=16383 => o.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes()),
-        16384..=1073741823 => o.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes()),
-        _ => o.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes()),
-    }
-}
-
-pub fn get_varint(b: &[u8]) -> Option<(u64, usize)> {
-    let first = *b.first()?;
-    let len = 1usize << (first >> 6);
-    if b.len() < len {
-        return None;
-    }
-    let mut v = (first & 0x3f) as u64;
-    for &x in &b[1..len] {
-        v = (v << 8) | x as u64;
-    }
-    Some((v, len))
 }
 
 pub fn tcp_request(addr: &str) -> Vec<u8> {

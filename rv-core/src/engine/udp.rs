@@ -122,7 +122,10 @@ impl Engine {
         }
         let (out, trace) = self.udp_session_out(src, dst, process.as_deref());
         let served = main_proxy(&out, trace.last.as_deref()).then(|| std::cell::Cell::new(false));
+        let counted = crate::traffic::open(process.as_deref().unwrap_or_default(), &dst.ip().to_string(), target(&out, &trace));
+        counted.fetch_add(first.1.len() as u64, Relaxed);
         let seen = |from: SocketAddr, data: &[u8]| {
+            counted.fetch_add(data.len() as u64, Relaxed);
             if let Some(s) = &served {
                 s.set(true);
             }
@@ -164,6 +167,8 @@ impl Engine {
         let mut ctx = udp_ctx(source, fake, true, process);
         ctx.domain = Some(&name);
         let (out, trace) = Box::pin(self.route_async(&ctx)).await;
+        let counted = crate::traffic::open(process.unwrap_or_default(), &name, target(&out, &trace));
+        counted.fetch_add(first.1.len() as u64, Relaxed);
         let via = trace.path;
         if matches!(out, Out::Block) {
             return Ok(());
@@ -172,6 +177,7 @@ impl Engine {
         let to_real = |d: SocketAddr| if d.ip() == fake.ip() { SocketAddr::new(real, d.port()) } else { d };
         let served = main_proxy(&out, trace.last.as_deref()).then(|| std::cell::Cell::new(false));
         let back = |from: SocketAddr, data: &[u8]| {
+            counted.fetch_add(data.len() as u64, Relaxed);
             if let Some(s) = &served {
                 s.set(true);
             }

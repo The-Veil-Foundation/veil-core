@@ -394,6 +394,17 @@ impl<S: AsyncWrite + DirectCapable + Unpin> VisionStream<S> {
         Poll::Ready(Ok(()))
     }
 
+    fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.header.is_some() {
+            self.encode_empty();
+        }
+        ready!(self.poll_drain(cx))?;
+        if self.state.uplink_writer_direct_copy {
+            ready!(self.poll_switch_write(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.flushing {
@@ -444,25 +455,13 @@ impl<S: AsyncRead + AsyncWrite + DirectCapable + Unpin> AsyncWrite for VisionStr
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.header.is_some() {
-            this.encode_empty();
-        }
-        ready!(this.poll_drain(cx))?;
-        if this.state.uplink_writer_direct_copy {
-            ready!(this.poll_switch_write(cx))?;
-        }
+        ready!(this.poll_settle(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.header.is_some() {
-            this.encode_empty();
-        }
-        ready!(this.poll_drain(cx))?;
-        if this.state.uplink_writer_direct_copy {
-            ready!(this.poll_switch_write(cx))?;
-        }
+        ready!(this.poll_settle(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }

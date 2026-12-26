@@ -166,7 +166,7 @@ async fn ping_phase(
 }
 
 async fn pick_outbound(profile: &Profile, protect: Option<Protect>) -> Result<(String, Proxy), Error> {
-    let members = profile.balancer_members();
+    let members = crate::tune::members(profile);
     if members.len() < 2 {
         let main = profile.main_outbound().ok_or_else(|| Error::Config("profile has no proxy outbound".into()))?;
         return Ok((main.tag.clone(), Proxy::build(profile, &main.tag, protect)?));
@@ -217,14 +217,7 @@ async fn servers(proxy: &Proxy) -> Result<Vec<Server>, Error> {
 
 async fn https_get(proxy: &Proxy, host: &str, path: &str) -> Result<Vec<u8>, Error> {
     let s = proxy.connect(Address::Domain(host.into()), 443).await?;
-    let cfg = std::sync::Arc::new(rv_tls::ClientConfig {
-        server_name: host.into(),
-        alpn: vec![b"http/1.1".to_vec()],
-        alpn_override: true,
-        fingerprint: rv_tls::Fingerprint::Chrome,
-        verify: rv_tls::Verify::WebPki,
-    });
-    let mut t = rv_tls::connect(s, cfg).await?;
+    let mut t = rv_tls::connect(s, rv_tls::ClientConfig::chrome(host, &[b"http/1.1"])).await?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {UA}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     );
@@ -234,7 +227,7 @@ async fn https_get(proxy: &Proxy, host: &str, path: &str) -> Result<Vec<u8>, Err
     let _ = t.read_to_end(&mut buf).await;
     let end = find(&buf, b"\r\n\r\n").ok_or_else(|| other("no http response"))?;
     let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-    let code = status(head.as_bytes());
+    let code = crate::ping::status_code(head.as_bytes());
     if !(200..300).contains(&code) {
         return Err(other(format!("{host}: http {code}")));
     }
@@ -246,11 +239,7 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
 }
 
-fn status(head: &[u8]) -> u16 {
-    head.get(9..12).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| c.parse().ok()).unwrap_or(0)
-}
-
-fn dechunk(mut b: &[u8]) -> Vec<u8> {
+pub(crate) fn dechunk(mut b: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(i) = find(b, b"\r\n") {
         let size = std::str::from_utf8(&b[..i]).ok().and_then(|s| usize::from_str_radix(s.split(';').next().unwrap_or("").trim(), 16).ok());
@@ -311,7 +300,7 @@ impl Conn {
             self.buf.extend_from_slice(&chunk[..n]);
         };
         let head = String::from_utf8_lossy(&self.buf[..end]).to_ascii_lowercase();
-        let code = status(head.as_bytes());
+        let code = crate::ping::status_code(head.as_bytes());
         let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok());
         self.buf.drain(..end + 4);
         Ok((code, len))
@@ -497,7 +486,7 @@ async fn wait_until(stop: &dyn Fn() -> bool) {
     }
 }
 
-async fn join_all<T, F: Future<Output = T>>(futs: impl Iterator<Item = F>) -> Vec<T> {
+pub(crate) async fn join_all<T, F: Future<Output = T>>(futs: impl Iterator<Item = F>) -> Vec<T> {
     let mut futs: Vec<Pin<Box<F>>> = futs.map(Box::pin).collect();
     let mut out: Vec<Option<T>> = futs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {

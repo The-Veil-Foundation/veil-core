@@ -17,7 +17,7 @@ const CMD_CONNECT: u8 = 1;
 const CMD_UDP: u8 = 3;
 
 pub struct TrojanOutbound {
-    key: [u8; 56],
+    key: String,
     stream: Stream,
 }
 
@@ -54,19 +54,12 @@ impl TrojanOutbound {
 
     pub fn new(profile: &Profile, ob: &Outbound, t: &rv_config::Trojan, protect: Option<Protect>) -> Result<Self, Error> {
         let stream = Stream::new(profile, ob, &t.address, t.port, protect)?;
-        let digest = sha2::Sha224::digest(t.password.as_bytes());
-        let mut key = [0u8; 56];
-        for (i, b) in digest.iter().enumerate() {
-            let hex = b"0123456789abcdef";
-            key[2 * i] = hex[(b >> 4) as usize];
-            key[2 * i + 1] = hex[(b & 15) as usize];
-        }
-        Ok(Self { key, stream })
+        Ok(Self { key: crate::hex(&sha2::Sha224::digest(t.password.as_bytes())), stream })
     }
 
     fn header(&self, cmd: u8, dest: &Address, port: u16) -> Vec<u8> {
         let mut h = Vec::with_capacity(56 + 2 + 1 + 1 + 255 + 2 + 2);
-        h.extend_from_slice(&self.key);
+        h.extend_from_slice(self.key.as_bytes());
         h.extend_from_slice(b"\r\n");
         h.push(cmd);
         put_addr(&mut h, dest, port);
@@ -134,11 +127,9 @@ impl TrojanOutbound {
                     crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
                 }
                 _ = &mut idle => {
-                    let deadline = last + UDP_IDLE;
-                    if tokio::time::Instant::now() >= deadline {
+                    if crate::udp_expired(last, idle.as_mut(), UDP_IDLE) {
                         return Ok(());
                     }
-                    idle.as_mut().reset(deadline);
                 }
             }
         }

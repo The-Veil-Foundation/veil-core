@@ -112,11 +112,11 @@ fn tcb_run<const STEPS: usize>() {
                 let _ = t.wants_output();
             }
             1 => {
-                t.output(now, &mut |parts| check_out(parts, key, mss), kani::any(), usize::MAX);
+                t.output(now, &mut |parts, _| check_out(parts, key, mss), kani::any(), usize::MAX);
             }
             2 => {
                 t.on_timeout(now);
-                t.output(now, &mut |parts| check_out(parts, key, mss), false, usize::MAX);
+                t.output(now, &mut |parts, _| check_out(parts, key, mss), false, usize::MAX);
                 t.check_done();
                 if !t.closed {
                     assert!(t.deadline().is_none_or(|d| d > now), "таймер без паузы");

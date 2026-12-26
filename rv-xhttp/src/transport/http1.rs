@@ -179,13 +179,7 @@ impl Writer {
                 self.flushing = false;
             }
             let Some(front) = self.pending.front() else { return Poll::Ready(Ok(())) };
-            while self.at < front.len() {
-                let n = ready!(Pin::new(&mut self.w).poll_write(cx, &front[self.at..]))?;
-                if n == 0 {
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
-                self.at += n;
-            }
+            ready!(rv_net::poll_write_all(&mut self.w, cx, front, &mut self.at))?;
             self.pending.pop_front();
             self.at = 0;
             self.flushing = true;
@@ -376,21 +370,9 @@ impl AsyncRead for Body {
     }
 }
 
-enum ResponseBody {
-    Plain(Body),
-    Gzip(Box<async_compression::tokio::bufread::GzipDecoder<tokio::io::BufReader<Body>>>),
-}
-impl AsyncRead for ResponseBody {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(b) => Pin::new(b).poll_read(cx, buf),
-            Self::Gzip(b) => Pin::new(b.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
 struct Stream {
     response: Option<LocalBoxFuture<io::Result<(Head, Reader)>>>,
-    body: Option<ResponseBody>,
+    body: Option<super::Decoded<Body>>,
     gzip: bool,
     writer: Writer,
     upload: bool,
@@ -409,12 +391,7 @@ impl AsyncRead for Stream {
             if head.status != 200 {
                 return Poll::Ready(Err(io::Error::other(format!("xhttp: status {}", head.status))));
             }
-            let b = Body { r, framing: head.framing };
-            self.body = Some(if self.gzip && head.gzip {
-                ResponseBody::Gzip(Box::new(async_compression::tokio::bufread::GzipDecoder::new(tokio::io::BufReader::new(b))))
-            } else {
-                ResponseBody::Plain(b)
-            });
+            self.body = Some(super::Decoded::new(Body { r, framing: head.framing }, self.gzip && head.gzip));
         }
         match &mut self.body {
             Some(b) => Pin::new(b).poll_read(cx, buf),

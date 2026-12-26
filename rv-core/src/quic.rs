@@ -1,10 +1,13 @@
 mod kx;
 mod moderate;
-pub(crate) use moderate::{Rx, Writable, bytes as recv_bytes};
+#[cfg(test)]
+pub(crate) use moderate::Plain;
 
 use crate::Error;
+use crate::outbound::{custom::udp as custom, hysteria::socket::Salamander};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
+use rv_config::UdpMask;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -24,10 +27,34 @@ pub(crate) fn initial_destination_cid() -> quinn_proto::ConnectionId {
     quinn_proto::RandomConnectionIdGenerator::new(len).generate_cid()
 }
 
-pub(crate) fn endpoint(socket: Arc<dyn AsyncUdpSocket>, runtime: Arc<dyn Runtime>, cid_len: usize) -> io::Result<quinn::Endpoint> {
+pub(crate) fn chrome_destination_cid() -> quinn_proto::ConnectionId {
+    use quinn_proto::ConnectionIdGenerator;
+    quinn_proto::RandomConnectionIdGenerator::new(8).generate_cid()
+}
+
+#[derive(Debug)]
+struct Brotli;
+
+impl rustls::compress::CertDecompressor for Brotli {
+    fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), rustls::compress::DecompressionFailed> {
+        let mut out = io::Cursor::new(output);
+        let mut input = input;
+        match brotli_decompressor::BrotliDecompress(&mut input, &mut out) {
+            Ok(()) if out.position() as usize == out.get_ref().len() => Ok(()),
+            _ => Err(rustls::compress::DecompressionFailed),
+        }
+    }
+
+    fn algorithm(&self) -> rustls::CertificateCompressionAlgorithm {
+        rustls::CertificateCompressionAlgorithm::Brotli
+    }
+}
+
+pub(crate) fn endpoint(socket: Arc<dyn AsyncUdpSocket>, runtime: Arc<dyn Runtime>, cid_len: usize, chrome: bool) -> io::Result<quinn::Endpoint> {
     let mut cfg = quinn::EndpointConfig::default();
-    cfg.grease_quic_bit(false).quic_go_compat(true);
-    cfg.max_udp_payload_size(1452).map_err(io::Error::other)?;
+    cfg.grease_quic_bit(false).quic_go_compat(true).chrome_parrot(chrome);
+    cfg.max_udp_payload_size(if chrome { 1472 } else { 1452 }).map_err(io::Error::other)?;
+    let cid_len = if chrome { 0 } else { cid_len };
     cfg.cid_generator(move || Box::new(quinn_proto::RandomConnectionIdGenerator::new(cid_len)));
     quinn::Endpoint::new_with_abstract_socket(cfg, None, socket, runtime)
 }
@@ -37,8 +64,17 @@ pub(crate) fn crypto(
     insecure: bool,
     pins: &rv_tls::Pins,
     alpn: &[Vec<u8>],
+    chrome: bool,
 ) -> Result<quinn::crypto::rustls::QuicClientConfig, Error> {
     let mut provider = kx::provider();
+    if chrome {
+        provider.kx_groups = vec![
+            &kx::HYBRID,
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ];
+    }
     provider.cipher_suites = vec![
         rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
         rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
@@ -48,19 +84,19 @@ pub(crate) fn crypto(
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::Config(e.to_string()))?;
-    let mut tls = if !pins.is_empty() {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinVerify { provider, pins: pins.clone(), server_name: server_name.into() }))
-            .with_no_client_auth()
-    } else if insecure {
-        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider))).with_no_client_auth()
+    let mut tls = if !pins.is_empty() || insecure {
+        let pins = (!pins.is_empty()).then(|| (pins.clone(), server_name.to_string()));
+        builder.dangerous().with_custom_certificate_verifier(Arc::new(CustomVerify { provider, pins })).with_no_client_auth()
     } else {
         builder.with_root_certificates(crate::roots()).with_no_client_auth()
     };
     tls.alpn_protocols = alpn.to_vec();
     tls.resumption = rustls::client::Resumption::disabled();
-    tls.go_quic_compat = true;
+    tls.go_quic_compat = !chrome;
+    tls.chrome_quic = chrome;
+    if chrome {
+        tls.cert_decompressors = vec![&Brotli];
+    }
     quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| Error::Config(e.to_string()))
 }
 
@@ -75,8 +111,9 @@ pub(crate) fn client_config(
     incoming: u64,
     datagrams: bool,
     bps: Arc<std::sync::atomic::AtomicU64>,
+    chrome: bool,
 ) -> Result<quinn::ClientConfig, Error> {
-    client_config_at(crypto, q, incoming, datagrams, bps, std::time::SystemTime::now())
+    client_config_at(crypto, q, incoming, datagrams, bps, std::time::SystemTime::now(), chrome)
 }
 
 #[cfg(feature = "plugins")]
@@ -86,7 +123,7 @@ pub(crate) fn client_config_announced(
     incoming: u64,
     datagrams: bool,
 ) -> Result<quinn::ClientConfig, Error> {
-    client_config_at(crypto, q, incoming, datagrams, Arc::new(std::sync::atomic::AtomicU64::new(0)), std::time::UNIX_EPOCH)
+    client_config_at(crypto, q, incoming, datagrams, Arc::new(std::sync::atomic::AtomicU64::new(0)), std::time::UNIX_EPOCH, false)
 }
 
 fn client_config_at(
@@ -96,6 +133,7 @@ fn client_config_at(
     datagrams: bool,
     bps: Arc<std::sync::atomic::AtomicU64>,
     now: std::time::SystemTime,
+    chrome: bool,
 ) -> Result<quinn::ClientConfig, Error> {
     let mut t = quinn::TransportConfig::default();
     t.max_idle_timeout(Some(Duration::from_secs(q.max_idle_timeout).try_into().map_err(|_| Error::Config("maxIdleTimeout".into()))?));
@@ -110,6 +148,19 @@ fn client_config_at(
     t.max_concurrent_uni_streams(100u8.into());
     t.allow_spin(false);
     t.initial_mtu(1280);
+    if chrome {
+        const STREAM: u32 = 6_291_456;
+        const CONN: u32 = 15_728_640;
+        t.max_idle_timeout(Some(Duration::from_secs(30).try_into().map_err(|_| Error::Config("maxIdleTimeout".into()))?));
+        t.stream_receive_window(var(q.max_stream_window.max(STREAM.into()))?);
+        t.receive_window(var(q.max_conn_window.max(CONN.into()))?);
+        t.initial_receive_windows(STREAM.into(), CONN.into());
+        t.datagram_receive_buffer_size(Some(1 << 20));
+        t.omit_datagram_param(false);
+        t.max_concurrent_bidi_streams(100u8.into());
+        t.max_concurrent_uni_streams(103u8.into());
+        t.initial_mtu(1250);
+    }
     if q.disable_path_mtu_discovery {
         t.mtu_discovery_config(None);
     }
@@ -123,30 +174,70 @@ fn client_config_at(
     }
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     cfg.transport_config(Arc::new(t));
-    cfg.initial_dst_cid_provider(Arc::new(crate::quic::initial_destination_cid));
+    cfg.initial_dst_cid_provider(Arc::new(if chrome { chrome_destination_cid } else { initial_destination_cid }));
     Ok(cfg)
+}
+
+pub(crate) fn masks(ob: &rv_config::Outbound) -> Result<Vec<UdpMask>, Error> {
+    let masks = &ob.stream.finalmask.udp;
+    match masks.iter().find_map(|m| if let UdpMask::Other(t) = m { Some(t) } else { None }) {
+        Some(t) => Err(Error::Unsupported(format!("finalmask udp {t}"))),
+        None => Ok(masks.clone()),
+    }
+}
+
+pub(crate) fn masked(udp: tokio::net::UdpSocket, masks: &[UdpMask]) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    const ROOM: usize = 1500 - 48 - 1280;
+    let (mut extra, mut whole) = (0, true);
+    for m in masks {
+        match m {
+            UdpMask::Salamander { packet_size, .. } => {
+                extra += Salamander::SALT;
+                whole &= packet_size.is_none();
+            }
+            UdpMask::Custom(c) => match custom::sizes(c)?.0 {
+                n if c.standalone => whole &= n < 1400,
+                n => extra += n,
+            },
+            UdpMask::Other(_) => {}
+        }
+    }
+    let udp = udp.into_std()?;
+    let mut io: Arc<dyn AsyncUdpSocket> =
+        if whole && extra <= ROOM { Arc::new(moderate::Moderated::new(udp)?) } else { Arc::new(moderate::Plain::new(udp)?) };
+    for m in masks.iter().rev() {
+        io = match m {
+            UdpMask::Salamander { password, packet_size } => Arc::new(Salamander::new(io, password, *packet_size)?),
+            UdpMask::Custom(c) => Arc::new(custom::Masked::new(io, c.clone())?),
+            UdpMask::Other(t) => return Err(io::Error::other(format!("finalmask udp {t}"))),
+        };
+    }
+    Ok(io)
 }
 
 pub(crate) fn socket_endpoint(
     server: SocketAddr,
     q: &rv_config::QuicParams,
-    mask: Option<&(String, Option<(u32, u32)>)>,
+    masks: &[rv_config::UdpMask],
     protect: Option<&rv_net::Protect>,
     cid_len: usize,
+    chrome: bool,
 ) -> io::Result<quinn::Endpoint> {
     let runtime: Arc<dyn Runtime> = Arc::new(quinn::TokioRuntime);
-    let (protect, mask, v6) = (protect.cloned(), mask.cloned(), server.is_ipv6());
+    let (protect, masks, v6) = (protect.cloned(), masks.to_vec(), server.is_ipv6());
     let make = {
         #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(unused_variables))]
         let runtime = runtime.clone();
         move || -> io::Result<Arc<dyn AsyncUdpSocket>> {
             let udp = rv_net::udp_socket(v6, protect.as_ref())?;
-            let inner: Arc<dyn AsyncUdpSocket> = match &mask {
-                Some((pw, gecko)) => Arc::new(crate::outbound::hysteria::socket::Salamander::new(udp, pw, *gecko)?),
+            let inner: Arc<dyn AsyncUdpSocket> = if !masks.is_empty() {
+                masked(udp, &masks)?
+            } else {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                None => Arc::new(moderate::Moderated::new(udp.into_std()?)?),
+                let plain: Arc<dyn AsyncUdpSocket> = Arc::new(moderate::Moderated::new(udp.into_std()?)?);
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                None => runtime.wrap_udp_socket(udp.into_std()?)?,
+                let plain = runtime.wrap_udp_socket(udp.into_std()?)?;
+                plain
             };
             Ok(Arc::new(GsoGuard(inner)))
         }
@@ -157,52 +248,16 @@ pub(crate) fn socket_endpoint(
     } else {
         crate::outbound::hysteria::hop::Hop::new(server, q.udp_hop_ports.clone(), q.udp_hop_interval, first, Box::new(make))
     };
-    endpoint(socket, runtime, cid_len)
+    endpoint(socket, runtime, cid_len, chrome)
 }
 
 #[derive(Debug)]
-struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 is not used by QUIC".into()))
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-#[derive(Debug)]
-struct PinVerify {
+struct CustomVerify {
     provider: Arc<rustls::crypto::CryptoProvider>,
-    pins: rv_tls::Pins,
-    server_name: String,
+    pins: Option<(rv_tls::Pins, String)>,
 }
 
-impl rustls::client::danger::ServerCertVerifier for PinVerify {
+impl rustls::client::danger::ServerCertVerifier for CustomVerify {
     fn verify_server_cert(
         &self,
         end_entity: &rustls::pki_types::CertificateDer<'_>,
@@ -211,8 +266,11 @@ impl rustls::client::danger::ServerCertVerifier for PinVerify {
         _: &[u8],
         _: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let Some((pins, server_name)) = &self.pins else {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        };
         let certs: Vec<Vec<u8>> = std::iter::once(end_entity).chain(intermediates).map(|c| c.to_vec()).collect();
-        rv_tls::verify_pinned(&certs, &self.pins, &self.server_name)
+        rv_tls::verify_pinned(&certs, pins, server_name)
             .map(|_| rustls::client::danger::ServerCertVerified::assertion())
             .map_err(|e| rustls::Error::General(e.to_string()))
     }
@@ -317,9 +375,9 @@ mod tests {
     }
 
     fn client(peer: SocketAddr, q: &rv_config::QuicParams) -> (quinn::Endpoint, quinn::ClientConfig) {
-        let endpoint = socket_endpoint(peer, q, None, None, 0).unwrap();
-        let crypto = crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()]).unwrap();
-        let cfg = client_config(crypto, q, 0, false, Arc::new(std::sync::atomic::AtomicU64::new(0))).unwrap();
+        let endpoint = socket_endpoint(peer, q, &[], None, 0, false).unwrap();
+        let crypto = crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()], false).unwrap();
+        let cfg = client_config(crypto, q, 0, false, Arc::new(std::sync::atomic::AtomicU64::new(0)), false).unwrap();
         (endpoint, cfg)
     }
 
@@ -393,8 +451,8 @@ mod tests {
             let mut ecfg = quinn_proto::EndpointConfig::default();
             ecfg.grease_quic_bit(false).quic_go_compat(true);
             let mut client = quinn_proto::Endpoint::new(Arc::new(ecfg), None, true, Some([2; 32]));
-            let crypto = crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()]).unwrap();
-            let cfg = client_config_at(crypto, q, 0, datagrams, Arc::new(std::sync::atomic::AtomicU64::new(0)), at).unwrap();
+            let crypto = crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()], false).unwrap();
+            let cfg = client_config_at(crypto, q, 0, datagrams, Arc::new(std::sync::atomic::AtomicU64::new(0)), at, false).unwrap();
             let (ch, conn) = client.connect(now, cfg, SERVER, "test.local").unwrap();
             Pair { now, client: (client, ch, conn), server: (server, None), last: now }
         }

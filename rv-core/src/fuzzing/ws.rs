@@ -13,6 +13,7 @@ pub fn frames(data: &[u8]) {
     }
     let mut ws = WsStream {
         phase: Phase::Open(Box::new(client)),
+        early_sent: 0,
         settings: Rc::new(Settings::new(&rv_config::Ws::default(), "fuzz.test")),
         rbuf: ReadBuffer::default(),
         flush_pending: false,

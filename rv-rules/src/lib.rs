@@ -3,7 +3,8 @@ pub mod mihomo;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     net::IpAddr,
     str::FromStr,
     sync::{Arc, Mutex, PoisonError},
@@ -30,6 +31,11 @@ pub struct RouteCtx<'a> {
     pub protocol: Option<&'a str>,
     pub inbound_tag: Option<&'a str>,
     pub process: Option<&'a str>,
+}
+impl<'a> RouteCtx<'a> {
+    pub fn new(domain: Option<&'a str>, ip: Option<IpAddr>, port: u16, network: Network) -> Self {
+        Self { domain, ip, port, source_port: None, network, protocol: None, inbound_tag: None, process: None }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -92,15 +98,22 @@ impl GeoData {
         let Some(xs) = geo_entry(&self.geosite, cat) else {
             return Ok(None);
         };
-        let mut domains = Domains::default();
-        let mut warnings = Vec::new();
-        let mut cats = HashSet::from([key.clone()]);
-        for x in xs {
-            domains.push(x, self, &mut cats, &mut warnings);
-        }
-        let site = Arc::new(Site { matcher: domains.build(&mut warnings)?, warnings });
+        let mut site = SiteBuilder::new(&key);
+        xs.iter().for_each(|x| site.push(x, self));
+        let site = Arc::new(site.build()?);
         cache.insert(key, site.clone());
         Ok(Some(site))
+    }
+
+    pub fn add_site(&self, cat: &str, site: SiteBuilder) -> Result<(), Error> {
+        let site = Arc::new(site.build()?);
+        self.compiled.site.lock().unwrap_or_else(PoisonError::into_inner).insert(cat.to_ascii_lowercase(), site);
+        Ok(())
+    }
+
+    pub fn has_site(&self, cat: &str) -> bool {
+        geo_entry(&self.geosite, cat).is_some()
+            || self.compiled.site.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&cat.to_ascii_lowercase())
     }
 }
 const PRIVATE: [&str; 18] = [
@@ -261,7 +274,7 @@ fn parse_ip_range(s: &str) -> Option<(bool, IpRange)> {
 
 enum DomainMatcher {
     Sub(AhoCorasick),
-    Suffix(HashSet<String>),
+    Suffix(Box<[u64]>),
     Regex(regex_lite::Regex),
     Any(Vec<DomainMatcher>),
     Site(Arc<Site>),
@@ -270,6 +283,29 @@ struct Site {
     matcher: Option<DomainMatcher>,
     warnings: Vec<String>,
 }
+pub struct SiteBuilder {
+    domains: Domains,
+    cats: HashSet<String>,
+    warnings: Vec<String>,
+}
+impl SiteBuilder {
+    pub fn new(cat: &str) -> Self {
+        Self { domains: Domains::default(), cats: HashSet::from([cat.to_ascii_lowercase()]), warnings: Vec::new() }
+    }
+
+    pub fn push(&mut self, entry: &str, geo: &GeoData) {
+        self.domains.push(entry, geo, &mut self.cats, &mut self.warnings);
+    }
+
+    fn build(mut self) -> Result<Site, Error> {
+        Ok(Site { matcher: self.domains.build(&mut self.warnings)?, warnings: self.warnings })
+    }
+}
+fn name_key(full: bool, name: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    (full, name).hash(&mut h);
+    h.finish()
+}
 impl DomainMatcher {
     fn is_match(&self, domain: &str) -> bool {
         match self {
@@ -277,12 +313,13 @@ impl DomainMatcher {
             Self::Regex(re) => re.is_match(&domain.to_ascii_lowercase()),
             Self::Suffix(set) => {
                 let d = domain.to_ascii_lowercase();
-                if set.contains(&format!("={d}")) {
+                let has = |full: bool, d: &str| set.binary_search(&name_key(full, d)).is_ok();
+                if has(true, &d) {
                     return true;
                 }
                 let mut rest = d.as_str();
                 loop {
-                    if set.contains(rest) {
+                    if has(false, rest) {
                         return true;
                     }
                     match rest.find('.') {
@@ -338,8 +375,112 @@ struct Rule {
     tag: Option<String>,
     balancer: Option<String>,
     nets: Vec<(IpAddr, u8)>,
+    except: Vec<Rule>,
 }
 impl Rule {
+    fn uses_process(&self) -> bool {
+        !self.processes.is_empty() || self.except.iter().any(Rule::uses_process)
+    }
+
+    fn uses_domain(&self) -> bool {
+        self.domain_present || self.except.iter().any(Rule::uses_domain)
+    }
+
+    fn uses_ip(&self) -> bool {
+        self.ip_present || self.except.iter().any(Rule::uses_ip)
+    }
+
+    fn read(idx: usize, v: &Value, geo: &GeoData, warnings: &mut Vec<String>) -> Result<Option<Rule>, Error> {
+        let mut dom = Vec::new();
+        let mut dom_present = false;
+        if v.get("domain").is_some() {
+            dom_present = true;
+            dom.extend(field(v, "domain"));
+        }
+        if v.get("domains").is_some() {
+            dom_present = true;
+            dom = field(v, "domains");
+        }
+        dom_present &= !dom.is_empty();
+        let domain = if dom_present { compile_domains(&dom, geo, warnings)? } else { None };
+        let mut pos = IpSide::default();
+        let mut neg = IpSide::default();
+        let mut codes = HashSet::new();
+        let ip_values = field(v, "ip");
+        let ip_present = !ip_values.is_empty();
+        let nets: Option<Vec<(IpAddr, u8)>> = ip_values.iter().map(|s| cidr(s)).collect();
+        for ip in ip_values {
+            add_range(&ip, geo, &mut codes, &mut pos, &mut neg, warnings);
+        }
+        let ips: Vec<IpMatcher> = [pos.matcher(false), neg.matcher(true)].into_iter().flatten().collect();
+        let ports = v.get("port").map(port_ranges).unwrap_or_default();
+        if v.get("port").is_some_and(|p| !p.is_null()) && ports.is_empty() {
+            warnings.push(format!("rule {idx}: unreadable port {}; rule ignored", v["port"]));
+            return Ok(None);
+        }
+        if let Some(k) = ["sourceIP", "source", "user", "vlessRoute", "attrs", "localIP", "localPort"]
+            .iter()
+            .find(|k| v.get(**k).is_some_and(|x| !x.is_null()))
+        {
+            warnings.push(format!("rule {idx}: condition `{k}` cannot be evaluated on the client; rule ignored"));
+            return Ok(None);
+        }
+        let os = field(v, "localOS");
+        if !os.is_empty() && !os.iter().any(|o| o.eq_ignore_ascii_case(LOCAL_OS)) {
+            return Ok(None);
+        }
+        let source_ports = v.get("sourcePort").map(port_ranges).unwrap_or_default();
+        if v.get("sourcePort").is_some_and(|p| !p.is_null()) && source_ports.is_empty() {
+            warnings.push(format!("rule {idx}: unreadable sourcePort {}; rule ignored", v["sourcePort"]));
+            return Ok(None);
+        }
+        let networks: Vec<Network> = field(v, "network")
+            .iter()
+            .filter_map(|s| match s.to_ascii_lowercase().as_str() {
+                "tcp" => Some(Network::Tcp),
+                "udp" => Some(Network::Udp),
+                _ => None,
+            })
+            .collect();
+        if networks.is_empty() && !field(v, "network").is_empty() {
+            warnings.push(format!("rule {idx}: unknown network {}; rule ignored", v["network"]));
+            return Ok(None);
+        }
+        let mut except = Vec::new();
+        for e in v.get("except").and_then(Value::as_array).into_iter().flatten() {
+            except.extend(Rule::read(idx, e, geo, warnings)?);
+        }
+        let protocols = field(v, "protocol");
+        let inbounds = field(v, "inboundTag");
+        let processes = [field(v, "processName"), field(v, "process")].concat();
+        let plain = ip_present
+            && !dom_present
+            && ports.is_empty()
+            && source_ports.is_empty()
+            && (networks.is_empty() || (networks.contains(&Network::Tcp) && networks.contains(&Network::Udp)))
+            && protocols.is_empty()
+            && inbounds.is_empty()
+            && processes.is_empty()
+            && except.is_empty();
+        Ok(Some(Rule {
+            nets: nets.filter(|_| plain).unwrap_or_default(),
+            memo: domain.as_ref().is_some_and(DomainMatcher::has_regex).then(Memo::default),
+            domain,
+            domain_present: dom_present,
+            ip_present,
+            ips,
+            ports,
+            source_ports,
+            networks,
+            protocols,
+            inbounds,
+            processes,
+            tag: None,
+            balancer: None,
+            except,
+        }))
+    }
+
     fn may_catch(&self, four: bool, r: IpRange) -> bool {
         if self.ip_present && self.ips.is_empty() {
             return false;
@@ -386,7 +527,7 @@ impl Rule {
         if !self.processes.is_empty() && !c.process.is_some_and(|p| self.processes.iter().any(|x| x.eq_ignore_ascii_case(p))) {
             return false;
         }
-        true
+        !self.except.iter().any(|e| e.matches(c))
     }
 }
 fn port_contains(rs: &[(u16, u16)], p: u16) -> bool {
@@ -434,9 +575,12 @@ fn port_ranges(v: &Value) -> Vec<(u16, u16)> {
     merged
 }
 fn add_range(s: &str, geo: &GeoData, codes: &mut HashSet<(bool, String)>, pos: &mut IpSide, neg: &mut IpSide, warnings: &mut Vec<String>) {
-    let (negate, src) = s.strip_prefix('!').map_or((false, s), |x| (true, x));
+    let cut = |s: &str| s.len() - s.trim_start_matches('!').len();
+    let src = &s[cut(s)..];
+    let code = src.strip_prefix("geoip:").map(|c| (cut(c), &c[cut(c)..]));
+    let negate = (cut(s) + code.map_or(0, |(n, _)| n)) % 2 == 1;
     let side = if negate { neg } else { pos };
-    if let Some(code) = src.strip_prefix("geoip:") {
+    if let Some((_, code)) = code {
         if !codes.insert((negate, code.to_ascii_lowercase())) {
             return;
         }
@@ -457,7 +601,7 @@ fn geo_entry<'a, T>(map: &'a HashMap<String, T>, code: &str) -> Option<&'a T> {
 #[derive(Default)]
 struct Domains {
     subs: Vec<String>,
-    suffix: HashSet<String>,
+    suffix: Vec<u64>,
     regexes: Vec<String>,
 }
 impl Domains {
@@ -484,10 +628,12 @@ impl Domains {
         }
         if let Some(x) = e.strip_prefix("regexp:") {
             self.regexes.push(x.to_owned());
+        } else if let Some(x) = e.strip_prefix("dotless:") {
+            self.regexes.push(if x.is_empty() { "^[^.]*$".into() } else { format!("^[^.]*{x}[^.]*$") });
         } else if let Some(x) = e.strip_prefix("domain:") {
-            self.suffix.insert(x.to_ascii_lowercase());
+            self.suffix.push(name_key(false, &x.to_ascii_lowercase()));
         } else if let Some(x) = e.strip_prefix("full:") {
-            self.suffix.insert(format!("={}", x.to_ascii_lowercase()));
+            self.suffix.push(name_key(true, &x.to_ascii_lowercase()));
         } else {
             let x = e.strip_prefix("keyword:").unwrap_or(e);
             if !x.is_empty() {
@@ -496,7 +642,7 @@ impl Domains {
         }
     }
 
-    fn build(self, warnings: &mut Vec<String>) -> Result<Option<DomainMatcher>, Error> {
+    fn build(mut self, warnings: &mut Vec<String>) -> Result<Option<DomainMatcher>, Error> {
         let mut matchers = Vec::new();
         if !self.subs.is_empty() {
             match AhoCorasickBuilder::new()
@@ -510,13 +656,15 @@ impl Domains {
             }
         }
         if !self.suffix.is_empty() {
-            matchers.push(DomainMatcher::Suffix(self.suffix));
+            self.suffix.sort_unstable();
+            self.suffix.dedup();
+            matchers.push(DomainMatcher::Suffix(self.suffix.into_boxed_slice()));
         }
         if !self.regexes.is_empty() {
             let mut valid = Vec::new();
             for pattern in self.regexes {
                 if let Err(err) = regex_lite::RegexBuilder::new(&pattern).size_limit(REGEX_SIZE_MAX).build() {
-                    return Err(Error::Invalid(format!("invalid domain regex {pattern:?}: {err}")));
+                    warnings.push(format!("invalid domain regex {pattern:?}: {err}; value skipped"));
                 } else {
                     valid.push(pattern);
                 }
@@ -594,6 +742,8 @@ fn compile_domains(entries: &[String], geo: &GeoData, warnings: &mut Vec<String>
     Ok((!matchers.is_empty()).then_some(DomainMatcher::Any(matchers)))
 }
 
+const LOCAL_OS: &str = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
+
 pub struct Router {
     rules: Vec<Rule>,
     warnings: Vec<String>,
@@ -615,90 +765,14 @@ impl Router {
                 warnings.push(format!("rule {idx}: only type=field is supported; rule ignored"));
                 continue;
             }
-            let mut dom = Vec::new();
-            let mut dom_present = false;
-            if v.get("domain").is_some() {
-                dom_present = true;
-                dom.extend(field(v, "domain"));
-            }
-            if v.get("domains").is_some() {
-                dom_present = true;
-                dom = field(v, "domains");
-            }
-            dom_present &= !dom.is_empty();
-            let domain = if dom_present { compile_domains(&dom, geo, &mut warnings)? } else { None };
-            let mut pos = IpSide::default();
-            let mut neg = IpSide::default();
-            let mut codes = HashSet::new();
-            let ip_values = field(v, "ip");
-            let ip_present = !ip_values.is_empty();
-            let nets: Option<Vec<(IpAddr, u8)>> = ip_values.iter().map(|s| cidr(s)).collect();
-            for ip in ip_values {
-                add_range(&ip, geo, &mut codes, &mut pos, &mut neg, &mut warnings);
-            }
-            let ips: Vec<IpMatcher> = [pos.matcher(false), neg.matcher(true)].into_iter().flatten().collect();
-            let ports = v.get("port").map(port_ranges).unwrap_or_default();
-            if v.get("port").is_some_and(|p| !p.is_null()) && ports.is_empty() {
-                warnings.push(format!("rule {idx}: unreadable port {}; rule ignored", v["port"]));
-                continue;
-            }
-            if let Some(k) = ["sourceIP", "source", "user", "vlessRoute", "attrs", "localIP", "localPort"]
-                .iter()
-                .find(|k| v.get(**k).is_some_and(|x| !x.is_null()))
-            {
-                warnings.push(format!("rule {idx}: condition `{k}` cannot be evaluated on the client; rule ignored"));
-                continue;
-            }
-            let os = field(v, "localOS");
-            if !os.is_empty() && !os.iter().any(|o| o.eq_ignore_ascii_case("android")) {
-                continue;
-            }
-            let source_ports = v.get("sourcePort").map(port_ranges).unwrap_or_default();
-            if v.get("sourcePort").is_some_and(|p| !p.is_null()) && source_ports.is_empty() {
-                warnings.push(format!("rule {idx}: unreadable sourcePort {}; rule ignored", v["sourcePort"]));
-                continue;
-            }
-            let networks: Vec<Network> = field(v, "network")
-                .iter()
-                .filter_map(|s| match s.to_ascii_lowercase().as_str() {
-                    "tcp" => Some(Network::Tcp),
-                    "udp" => Some(Network::Udp),
-                    _ => None,
-                })
-                .collect();
-            let target = v.get("outboundTag").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            let balancer = v.get("balancerTag").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-            if target.is_none() && balancer.is_none() {
+            let Some(mut rule) = Rule::read(idx, v, geo, &mut warnings)? else { continue };
+            let name = |key: &str| v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+            (rule.tag, rule.balancer) = (name("outboundTag"), name("balancerTag"));
+            if rule.tag.is_none() && rule.balancer.is_none() {
                 warnings.push(format!("rule {idx}: missing outboundTag/balancerTag; rule ignored"));
                 continue;
             }
-            let protocols = field(v, "protocol");
-            let inbounds = field(v, "inboundTag");
-            let processes = [field(v, "processName"), field(v, "process")].concat();
-            let plain = ip_present
-                && !dom_present
-                && ports.is_empty()
-                && source_ports.is_empty()
-                && (networks.is_empty() || (networks.contains(&Network::Tcp) && networks.contains(&Network::Udp)))
-                && protocols.is_empty()
-                && inbounds.is_empty()
-                && processes.is_empty();
-            rules.push(Rule {
-                nets: nets.filter(|_| plain).unwrap_or_default(),
-                memo: domain.as_ref().is_some_and(DomainMatcher::has_regex).then(Memo::default),
-                domain,
-                domain_present: dom_present,
-                ip_present,
-                ips,
-                ports,
-                source_ports,
-                networks,
-                protocols,
-                inbounds,
-                processes,
-                tag: target,
-                balancer,
-            });
+            rules.push(rule);
         }
         let strategy = match routing.get("domainStrategy").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase().as_str() {
             "ipifnonmatch" => DomainStrategy::IpIfNonMatch,
@@ -708,7 +782,7 @@ impl Router {
         Ok(Router { rules, warnings, strategy })
     }
     pub fn uses_process(&self) -> bool {
-        self.rules.iter().any(|r| !r.processes.is_empty())
+        self.rules.iter().any(Rule::uses_process)
     }
 
     pub fn route(&self, ctx: &RouteCtx<'_>) -> Decision {
@@ -717,7 +791,7 @@ impl Router {
     pub fn route_resolved(&self, ctx: &RouteCtx<'_>, ips: &[IpAddr]) -> Decision {
         for r in &self.rules {
             let mut c = ctx.clone();
-            let matched = if !r.ip_present || ips.is_empty() {
+            let matched = if ips.is_empty() || !r.uses_ip() {
                 r.matches(ctx)
             } else {
                 ips.iter().any(|ip| {
@@ -751,7 +825,7 @@ impl Router {
                     if r.domain_present && !ctx.domain.is_some_and(|d| r.domain_match(d)) {
                         continue;
                     }
-                    if r.ip_present {
+                    if r.uses_ip() {
                         return true;
                     }
                     if r.matches(ctx) {
@@ -763,7 +837,7 @@ impl Router {
         }
     }
     pub fn needs_domain(&self) -> bool {
-        self.rules.iter().any(|r| r.domain_present)
+        self.rules.iter().any(Rule::uses_domain)
     }
     pub fn warnings(&self) -> &[String] {
         &self.warnings

@@ -19,10 +19,6 @@ pub(crate) struct Level {
     /// Slots. We access these via the EntryInner `current_list` as well, so this needs to be an `UnsafeCell`.
     slot: [LinkedList<TimerShared>; LEVEL_MULT],
 
-    /// Earliest `registered_when` added to each slot since it was last emptied. A removed entry
-    /// leaves it unchanged, so it can only be early, never late. The driver parks until this
-    /// tick instead of the slot start: a timer far in the future then wakes the thread once, at
-    /// its deadline, rather than once per level on the way down (ryNet: battery patch).
     first: [u64; LEVEL_MULT],
 }
 
@@ -38,8 +34,6 @@ pub(crate) struct Expiration {
     /// The instant at which the slot needs to be processed.
     pub(crate) deadline: u64,
 
-    /// The instant at which the driver must wake up: the earliest entry of the slot, which can be
-    /// later than `deadline`.
     pub(crate) wake: u64,
 }
 
@@ -111,9 +105,6 @@ impl Level {
             self.occupied
         );
 
-        // Park until the earliest entry of the slot, not the slot start: the slot itself is still
-        // processed (cascaded) at its start whenever the thread is awake anyway. Entries of a lower
-        // level are all before this slot starts, so the order across levels holds.
         let first = self.first[slot];
         let wake = if self.level > 0 && first > deadline && first < deadline + slot_range { first } else { deadline };
 

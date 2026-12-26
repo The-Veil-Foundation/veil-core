@@ -338,7 +338,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             return Poll::Ready(Ok(()));
         }
         self.write_closed = true;
-        if !self.write_direct && self.tx.is_some() {
+        if !self.write_direct && !self.read_direct && self.tx.is_some() {
             self.queue(CT_ALERT, 0x0303, &[1, 0]);
             self.tx = None;
         }
@@ -605,6 +605,27 @@ mod wire_tests {
         assert!(peak <= 4 * WBUF_CAP, "send buffer grew to {peak}");
         std::future::poll_fn(|cx| c.poll_flush_app(cx)).await.unwrap();
         assert!(c.wbuf.is_empty() && c.wbuf.capacity() <= 2 * WBUF_CAP);
+    }
+
+    #[tokio::test]
+    async fn no_close_notify_once_either_direction_is_direct() {
+        use tokio::io::AsyncReadExt;
+        for direct_read in [false, true] {
+            let suite = suite_by_id(0x1301).unwrap();
+            let (io, mut peer) = tokio::io::duplex(64 * 1024);
+            let mut c = Conn::new(io);
+            c.rx = Some(Direction::new(suite, Secret::zeros(32)));
+            c.tx = Some(Direction::new(suite, Secret::zeros(32)));
+            if direct_read {
+                c.switch_read_to_direct();
+            }
+            std::future::poll_fn(|cx| c.poll_shutdown_app(cx)).await.unwrap();
+            std::future::poll_fn(|cx| c.poll_shutdown_app(cx)).await.unwrap();
+            drop(c);
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got.is_empty(), direct_read, "{got:?}");
+        }
     }
 
     #[tokio::test]

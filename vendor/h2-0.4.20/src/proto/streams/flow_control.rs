@@ -18,18 +18,11 @@ use std::fmt;
 const UNCLAIMED_NUMERATOR: i32 = 1;
 const UNCLAIMED_DENOMINATOR: i32 = 2;
 
-/// Когда возвращать окно приёма (WINDOW_UPDATE). Частота этих кадров видна по длинам записей
-/// TLS, поэтому клиент повторяет ту реализацию, под которую маскируется.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowRefresh {
-    /// h2: накопилась половина оставшегося окна.
     #[default]
     Half,
-    /// grpc-go (transport/flowcontrol.go): накопилась четверть окна. Окно соединения при этом
-    /// возвращается по приёму данных, а не по чтению (http2_client.go handleData, `t.fc.onData`):
-    /// непрочитанный поток не останавливает остальные.
     Quarter,
-    /// golang.org/x/net/http2 (inflow.add): накопилось 4 КБ или не меньше остатка окна.
     GoMin,
 }
 
@@ -126,7 +119,6 @@ impl FlowControl {
         }
     }
 
-    /// Всё невозвращённое окно, без порога: grpc-go возвращает его перед BDP-пингом (`t.fc.reset()`).
     pub fn unclaimed(&self) -> Option<WindowSize> {
         (self.available.0 > self.window_size.0).then(|| (self.available.0 - self.window_size.0) as WindowSize)
     }

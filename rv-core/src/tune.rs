@@ -1,7 +1,15 @@
+use std::borrow::Cow;
+
 use rv_config::{Fragment, Freedom, Outbound, OutboundKind, Profile, Range, StreamSettings};
 
 const VIA: &str = "chain-";
 const APP: &str = "rynet-app";
+
+pub(crate) fn members(profile: &Profile) -> Vec<&rv_config::Outbound> {
+    let mut all = profile.balancer_members();
+    all.retain(|o| !o.tag.starts_with(APP));
+    all
+}
 pub(crate) const FRAGMENT: &str = "rynet-fragment";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +29,12 @@ pub struct Tune {
     pub ipv4_only: bool,
 }
 
+fn named(v: &serde_json::Value) -> Option<(Cow<'_, str>, &str)> {
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+    let config = text("file").and_then(|f| rv_config::read_file(f).ok()).map(Cow::Owned).or_else(|| text("config").map(Cow::Borrowed))?;
+    Some((config, text("profile")?))
+}
+
 impl Tune {
     pub fn is_empty(&self) -> bool {
         self.via.is_none()
@@ -34,37 +48,28 @@ impl Tune {
 
     pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
         let mut t = Tune::default();
-        if let Some(c) = v.get("chain").filter(|c| c.is_object()) {
-            let config = c.get("config").and_then(|x| x.as_str()).unwrap_or_default();
-            let name = c.get("profile").and_then(|x| x.as_str()).unwrap_or_default();
-            if !config.is_empty() && !name.is_empty() {
-                let all = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
-                let p = rv_config::find_profile(&all, name).ok_or_else(|| {
-                    if crate::lang::english() {
-                        format!("Chain: no server \"{name}\"")
-                    } else {
-                        format!("Цепочка: нет сервера «{name}»")
-                    }
-                })?;
-                t.via = Some(p);
-            }
+        if let Some((config, name)) = v.get("chain").and_then(named) {
+            let all = rv_config::parse_subscription(&config).map_err(|e| e.to_string())?;
+            let p = rv_config::find_profile(&all, name).ok_or_else(|| {
+                if crate::lang::english() {
+                    format!("Chain: no server \"{name}\"")
+                } else {
+                    format!("Цепочка: нет сервера «{name}»")
+                }
+            })?;
+            t.via = Some(p);
         }
         for a in v.get("servers").and_then(|a| a.as_array()).into_iter().flatten() {
-            let config = a.get("config").and_then(|x| x.as_str()).unwrap_or_default();
-            let name = a.get("profile").and_then(|x| x.as_str()).unwrap_or_default();
+            let Some((config, name)) = named(a) else { continue };
             let tag = a.get("tag").and_then(|x| x.as_str()).unwrap_or_default();
-            if config.is_empty() || name.is_empty() || !tag.starts_with(APP) || tag.contains(',') {
+            if !tag.starts_with(APP) || tag.contains(',') {
                 continue;
             }
-            let all = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
+            let all = rv_config::parse_subscription(&config).map_err(|e| e.to_string())?;
             let mut group: Vec<Profile> = rv_config::find_profile(&all, name).into_iter().collect();
             for b in a.get("backups").and_then(|x| x.as_array()).into_iter().flatten() {
-                let config = b.get("config").and_then(|x| x.as_str()).unwrap_or_default();
-                let name = b.get("profile").and_then(|x| x.as_str()).unwrap_or_default();
-                if config.is_empty() || name.is_empty() {
-                    continue;
-                }
-                if let Some(p) = rv_config::parse_subscription(config).ok().and_then(|all| rv_config::find_profile(&all, name)) {
+                let Some((config, name)) = named(b) else { continue };
+                if let Some(p) = rv_config::parse_subscription(&config).ok().and_then(|all| rv_config::find_profile(&all, name)) {
                     group.push(p);
                 }
             }
@@ -142,8 +147,11 @@ impl Tune {
 
 fn pin(profile: &mut Profile, server: &Profile, tag: &str) {
     let Some(main) = server.main_outbound().or_else(|| server.outbounds.first()).map(|o| o.tag.clone()) else { return };
-    let renamed = |t: &str| if t == main { tag.to_string() } else { format!("{tag}-{t}") };
-    for ob in &server.outbounds {
+    graft(profile, server, |t| if t == main { tag.to_string() } else { format!("{tag}-{t}") });
+}
+
+fn graft(profile: &mut Profile, from: &Profile, renamed: impl Fn(&str) -> String) {
+    for ob in &from.outbounds {
         let mut ob = ob.clone();
         ob.tag = renamed(&ob.tag);
         if let Some(dp) = ob.stream.sockopt.dialer_proxy.take() {
@@ -199,15 +207,7 @@ fn chain(profile: &mut Profile, via: &Profile) -> Result<(), String> {
     if let OutboundKind::Unsupported { reason, .. } = &main.kind {
         return Err(reason.clone());
     }
-    let renamed = |t: &str| format!("{VIA}{t}");
-    for ob in &via.outbounds {
-        let mut ob = ob.clone();
-        ob.tag = renamed(&ob.tag);
-        if let Some(dp) = ob.stream.sockopt.dialer_proxy.take() {
-            ob.stream.sockopt.dialer_proxy = Some(renamed(&dp));
-        }
-        profile.outbounds.push(ob);
-    }
+    graft(profile, via, |t| format!("{VIA}{t}"));
     Ok(())
 }
 
@@ -287,6 +287,21 @@ mod tests {
     }
 
     #[test]
+    fn servers_are_read_from_files() {
+        let path = std::env::temp_dir().join(format!("rynet-tune-{}.json", std::process::id()));
+        std::fs::write(&path, EXIT).unwrap();
+        let v = serde_json::json!({
+            "chain": {"file": path, "profile": "exit"},
+            "servers": [{"file": path, "profile": "exit", "tag": "rynet-app0"}, {"file": "/nope", "profile": "exit", "tag": "rynet-app1"}],
+        });
+        let t = Tune::from_json(&v);
+        std::fs::remove_file(&path).unwrap();
+        let t = t.unwrap();
+        assert_eq!(t.via.unwrap().remarks, "exit");
+        assert_eq!(t.servers.iter().map(|(_, tag)| tag.as_str()).collect::<Vec<_>>(), ["rynet-app0"]);
+    }
+
+    #[test]
     fn rule_server_backups_become_a_fallback_balancer() {
         let v = serde_json::json!({"servers": [{"config": EXIT, "profile": "exit", "tag": "rynet-app0", "backups": [{"config": ENTRY, "profile": "entry"}]}]});
         let t = Tune::from_json(&v).unwrap();
@@ -295,6 +310,7 @@ mod tests {
         t.apply(&mut p).unwrap();
         assert!(matches!(p.outbound("rynet-app0~0").unwrap().kind, OutboundKind::Vless(_)));
         assert!(matches!(p.outbound("rynet-app0~1").unwrap().kind, OutboundKind::Trojan(_)));
+        assert!(members(&p).is_empty(), "a rule server never answers for the chosen one");
         let b = &p.routing.as_ref().unwrap()["balancers"][0];
         assert_eq!(b["tag"], "rynet-app0");
         assert_eq!(b["strategy"]["type"], "fallback");

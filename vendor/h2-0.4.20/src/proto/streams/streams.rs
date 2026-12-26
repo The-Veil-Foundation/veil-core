@@ -153,7 +153,6 @@ where
         Ok(())
     }
 
-    /// WINDOW_UPDATE соединения из очереди — раньше ближайшего PING и SETTINGS, как в grpc-go.
     pub fn send_queued_connection_window_updates<T>(
         &mut self,
         cx: &mut Context,

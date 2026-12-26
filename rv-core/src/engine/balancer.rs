@@ -20,6 +20,14 @@ impl Engine {
     }
 
     pub async fn probe_balancers(&self) {
+        tokio::select! {
+            biased;
+            () = self.cancel_setup.notified() => {}
+            () = self.probe_candidates() => {}
+        }
+    }
+
+    async fn probe_candidates(&self) {
         let epoch = self.network_epoch.get();
         let mut probed = std::collections::HashSet::new();
         for (tag, list) in &self.candidates {
@@ -40,7 +48,12 @@ impl Engine {
                             && let std::task::Poll::Ready((t, r)) = f.as_mut().poll(cx)
                         {
                             if self.network_epoch.get() == epoch {
-                                self.health.borrow_mut().entry(t).or_default().observe(r);
+                                let mut health = self.health.borrow_mut();
+                                let h = health.entry(t).or_default();
+                                match self.burst_window {
+                                    Some(n) => h.observe_window(r, n),
+                                    None => h.observe(r),
+                                }
                             }
                             *slot = None;
                         }
@@ -73,9 +86,20 @@ impl Engine {
                     self.health.borrow_mut().entry(t).or_default().observe(Some(rtt));
                     self.udp_routes.borrow_mut().clear();
                 }
-                _ => tracing::warn!("balancer {tag}: no candidate answered"),
+                _ => tracing::info!("balancer {tag}: no candidate answered"),
             }
         }
+    }
+
+    fn usable<'a, T>(&self, tag: &str, all: &'a [(String, T)], dead: impl Fn(&str) -> bool) -> Option<Vec<&'a (String, T)>> {
+        let mut list: Vec<_> = all.iter().filter(|(t, _)| !dead(t)).collect();
+        if list.is_empty() {
+            if self.fallbacks.contains_key(tag) {
+                return None;
+            }
+            list = all.iter().collect();
+        }
+        (!list.is_empty()).then_some(list)
     }
 
     pub(super) fn balance_choice(&self, tag: &str) -> Option<(String, Out)> {
@@ -90,32 +114,12 @@ impl Engine {
         let h = self.health.borrow();
         let dead = |t: &str| h.get(t).is_some_and(|h| h.fresh() && !h.alive);
         if measured && choices.get(tag).is_none_or(Vec::is_empty) {
-            let all = self.candidates.get(tag)?;
-            let mut list: Vec<_> = all.iter().filter(|(t, _)| !dead(t)).collect();
-            if list.is_empty() {
-                if self.fallbacks.contains_key(tag) {
-                    return None;
-                }
-                list = all.iter().collect();
-            }
-            if list.is_empty() {
-                return None;
-            }
+            let list = self.usable(tag, self.candidates.get(tag)?, dead)?;
             let pick = if matches!(self.strategies.get(tag), Some(crate::balance::Strategy::Fallback)) { 0 } else { crate::balance::random(list.len()) };
             let (t, p) = list[pick];
             return Some((t.clone(), Out::Proxy(p.clone())));
         }
-        let all = choices.get(tag)?;
-        let mut list: Vec<_> = all.iter().filter(|(t, _)| !dead(t)).collect();
-        if list.is_empty() {
-            if self.fallbacks.contains_key(tag) {
-                return None;
-            }
-            list = all.iter().collect();
-        }
-        if list.is_empty() {
-            return None;
-        }
+        let list = self.usable(tag, choices.get(tag)?, dead)?;
         let index = if matches!(self.strategies.get(tag), Some(crate::balance::Strategy::RoundRobin)) {
             let mut rr = self.round_robin.borrow_mut();
             let i = rr.entry(tag.to_string()).or_default();

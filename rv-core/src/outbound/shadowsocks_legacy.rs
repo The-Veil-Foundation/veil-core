@@ -192,14 +192,7 @@ impl LegacyStream {
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.written < self.out.len() {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.out[self.written..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.written += n;
-        }
-        Poll::Ready(Ok(()))
+        rv_net::poll_write_all(&mut self.inner, cx, &self.out, &mut self.written)
     }
 }
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["rv-plugin-abi", "rv-config", "rv-tls", "rv-net", "rv-vless", "rv-core", "rv-cli", "rv-tun", "rv-android", "rv-rules", "rv-xhttp", "rv-stats", "rv-desktop", "rv-host", "rv-ios"]
+members = ["rv-plugin-abi", "rv-config", "rv-tls", "rv-net", "rv-vless", "rv-core", "rv-cli", "rv-tun", "rv-android", "rv-rules", "rv-xhttp", "rv-stats", "rv-desktop", "rv-dbus", "rv-tray", "rv-host", "rv-ios", "rv-service"]
 
 [workspace.package]
 edition = "2024"

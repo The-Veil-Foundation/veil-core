@@ -78,7 +78,7 @@ pub fn parse(addr: &str, port: Option<u16>) -> Option<(Upstream, bool)> {
         "tls" | "quic" => 853,
         _ => 53,
     };
-    let (host, port) = split_host_port(authority, port.unwrap_or(default_port))?;
+    let (host, port) = rv_net::bootstrap::split_host_port(authority, port.unwrap_or(default_port))?;
     let up = match scheme.as_str() {
         "" | "udp" => Upstream::Udp(SocketAddr::new(host.parse::<IpAddr>().ok()?, port)),
         "tcp" => Upstream::Tcp { host, port },
@@ -89,29 +89,6 @@ pub fn parse(addr: &str, port: Option<u16>) -> Option<(Upstream, bool)> {
         _ => return None,
     };
     Some((up, local))
-}
-
-fn split_host_port(s: &str, default: u16) -> Option<(String, u16)> {
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(r) = s.strip_prefix('[') {
-        let (h, tail) = r.split_once(']')?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse().ok()?,
-            None if tail.is_empty() => default,
-            None => return None,
-        };
-        return Some((h.to_string(), port));
-    }
-    if s.parse::<IpAddr>().is_ok() {
-        return Some((s.to_string(), default));
-    }
-    match s.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') => Some((h.to_string(), p.parse().ok()?)),
-        Some(_) => None,
-        None => Some((s.to_string(), default)),
-    }
 }
 
 const INFLIGHT: usize = 64;
@@ -181,26 +158,13 @@ fn framed(query: Query, driver: Option<Pin<Box<dyn Future<Output = ()>>>>) -> Bo
 }
 
 pub async fn doh(io: BoxStream, host: &str, port: u16, path: &str) -> io::Result<BoxStream> {
-    let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let tls = rv_tls::connect(io, tls_config(host, alpn)).await.map_err(io::Error::other)?;
+    let tls = rv_tls::connect(io, rv_tls::ClientConfig::chrome(host, &[b"h2", b"http/1.1"])).await.map_err(io::Error::other)?;
     if tls.alpn().is_some_and(|a| a != b"h2") {
         return Err(io::Error::other("doh: server did not select h2"));
     }
     let tls = FrameFlush::new(tls, Records::GoHttp2);
-    let (send, conn) = h2::client::Builder::new()
-        .enable_push(false)
-        .initial_window_size(4 << 20)
-        .initial_connection_window_size((1 << 30) + 65535)
-        .max_frame_size(1 << 20)
-        .max_header_list_size(10 << 20)
-        .window_refresh(h2::WindowRefresh::GoMin)
-        .handshake::<_, Bytes>(tls)
-        .await
-        .map_err(io::Error::other)?;
-    let authority = match port {
-        443 => authority(host),
-        p => format!("{}:{p}", authority(host)),
-    };
+    let (send, conn) = rv_tls::go_http2().handshake::<_, Bytes>(tls).await.map_err(io::Error::other)?;
+    let authority = rv_net::authority(host, port, 443);
     let uri: http::Uri = format!("https://{authority}{path}").parse().map_err(|_| io::Error::other("doh: bad url"))?;
     let q: Query = Rc::new(move |msg| Box::pin(query(send.clone(), uri.clone(), msg)));
     let driver = Box::pin(async move {
@@ -212,18 +176,8 @@ pub async fn doh(io: BoxStream, host: &str, port: u16, path: &str) -> io::Result
 }
 
 pub async fn dot(io: BoxStream, host: &str) -> io::Result<BoxStream> {
-    let tls = rv_tls::connect(io, tls_config(host, vec![b"dot".to_vec()])).await.map_err(io::Error::other)?;
+    let tls = rv_tls::connect(io, rv_tls::ClientConfig::chrome(host, &[b"dot"])).await.map_err(io::Error::other)?;
     Ok(Box::new(tls))
-}
-
-fn tls_config(host: &str, alpn: Vec<Vec<u8>>) -> Arc<rv_tls::ClientConfig> {
-    Arc::new(rv_tls::ClientConfig {
-        server_name: host.to_string(),
-        alpn,
-        alpn_override: true,
-        fingerprint: rv_tls::Fingerprint::Chrome,
-        verify: rv_tls::Verify::WebPki,
-    })
 }
 
 pub(crate) const DOQ_ALPN: &[&[u8]] = &[b"http/1.1", b"h2", b"doq"];
@@ -239,9 +193,9 @@ pub async fn doq(host: &str, port: u16, protect: Option<&Protect>, ipv4_only: bo
     let udp = rv_net::udp_socket(server.is_ipv6(), protect)?;
     let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
     let socket: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(crate::quic::GsoGuard(runtime.wrap_udp_socket(udp.into_std()?)?));
-    let endpoint = crate::quic::endpoint(socket, runtime, 4)?;
+    let endpoint = crate::quic::endpoint(socket, runtime, 4, false)?;
     let alpn = DOQ_ALPN.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
-    let crypto = crate::quic::crypto(host, false, &rv_tls::Pins::default(), &alpn).map_err(io::Error::other)?;
+    let crypto = crate::quic::crypto(host, false, &rv_tls::Pins::default(), &alpn, false).map_err(io::Error::other)?;
     let mut t = quinn::TransportConfig::default();
     t.max_idle_timeout(Some(Duration::from_secs(30).try_into().map_err(io::Error::other)?));
     t.keep_alive_interval(None);
@@ -282,10 +236,6 @@ pub async fn doq(host: &str, port: u16, protect: Option<&Protect>, ipv4_only: bo
         })
     });
     Ok(framed(q, None))
-}
-
-fn authority(host: &str) -> String {
-    if host.contains(':') { format!("[{host}]") } else { host.to_string() }
 }
 
 async fn query(send: h2::client::SendRequest<Bytes>, uri: http::Uri, msg: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -778,7 +728,8 @@ pub fn fits_query(name: &str) -> bool {
 }
 
 pub fn query_for(name: &str, qtype: u16) -> Vec<u8> {
-    let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    let id = (rand_below(0x10000) as u16).to_be_bytes();
+    let mut q = vec![id[0], id[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
         q.push(label.len() as u8);
         q.extend_from_slice(label.as_bytes());

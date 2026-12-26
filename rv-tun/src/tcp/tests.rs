@@ -83,14 +83,14 @@ impl Rig {
     }
     fn flush(&mut self) -> Vec<Got> {
         let out = &mut self.out;
-        self.st.flush(Instant::now(), &mut |parts| out.push(got(parts)), true);
-        self.st.flush_deferred(Instant::now(), &mut |parts| out.push(got(parts)));
+        self.st.flush(Instant::now(), &mut |parts, _| out.push(got(parts)), true);
+        self.st.flush_deferred(Instant::now(), &mut |parts, _| out.push(got(parts)));
         std::mem::take(&mut self.out)
     }
     fn timers(&mut self) -> Vec<Got> {
         let out = &mut self.out;
-        self.st.on_timer(Instant::now(), &mut |parts| out.push(got(parts)));
-        self.st.flush(Instant::now(), &mut |parts| out.push(got(parts)), false);
+        self.st.on_timer(Instant::now(), &mut |parts, _| out.push(got(parts)));
+        self.st.flush(Instant::now(), &mut |parts, _| out.push(got(parts)), false);
         std::mem::take(&mut self.out)
     }
     fn connect(&mut self) -> u32 {
@@ -166,7 +166,7 @@ fn deferred_ack_rides_on_response() {
         tokio::task::yield_now().await;
         r.feed(seg(TCP_ACK | TCP_PSH, 1001, iss + 1, 502, &[], b"ping"));
         let out = &mut r.out;
-        r.st.flush(Instant::now(), &mut |p| out.push(got(p)), true);
+        r.st.flush(Instant::now(), &mut |p, _| out.push(got(p)), true);
         assert!(r.out.is_empty(), "чистый ACK придержан");
         let s = rd.await.unwrap();
         let o = r.flush();
@@ -419,7 +419,7 @@ fn ipv6_handshake_checksums_and_mss() {
         let parsed = packet::parse(&p).unwrap();
         assert!(matches!(st.input(&p, &parsed, Instant::now()), Verdict::None));
         let mut out = Vec::new();
-        st.flush(Instant::now(), &mut |parts| out.push(parts.concat()), false);
+        st.flush(Instant::now(), &mut |parts, _| out.push(parts.concat()), false);
         assert_eq!(out.len(), 1);
         let o = &out[0];
         let q = packet::parse(o).unwrap();
@@ -557,22 +557,66 @@ fn sack_blocks_fit_into_mtu_65535() {
         let p = seg(TCP_SYN, 1000, 0, 65535, &opts, &[]);
         st.input(&p, &packet::parse(&p).unwrap(), Instant::now());
         let mut raw: Vec<Vec<u8>> = Vec::new();
-        st.flush(Instant::now(), &mut |parts| raw.push(parts.concat()), false);
+        st.flush(Instant::now(), &mut |parts, _| raw.push(parts.concat()), false);
         let iss = u32::from_be_bytes(raw[0][24..28].try_into().unwrap());
         let p = seg(TCP_ACK, 1001, iss + 1, 0xffff, &[], &[]);
         let Verdict::Accept(mut s) = st.input(&p, &packet::parse(&p).unwrap(), Instant::now()) else { panic!() };
         let p = seg(TCP_ACK, 1101, iss + 1, 0xffff, &[], &[5; 100]);
         st.input(&p, &packet::parse(&p).unwrap(), Instant::now());
-        st.flush(Instant::now(), &mut |_| {}, false);
+        st.flush(Instant::now(), &mut |_, _| {}, false);
         s.write_all(&vec![7u8; 65495]).await.unwrap();
         raw.clear();
-        st.flush(Instant::now(), &mut |parts| raw.push(parts.concat()), false);
+        st.flush(Instant::now(), &mut |parts, _| raw.push(parts.concat()), false);
         assert!(raw.len() >= 2, "полный сегмент делится: место под SACK");
         for pk in &raw {
             assert!(pk.len() <= 65535);
             assert_eq!(u16::from_be_bytes([pk[2], pk[3]]) as usize, pk.len(), "длина IPv4");
         }
         drop(s);
+    });
+}
+
+#[test]
+fn gso_segments_split_into_the_same_stream() {
+    run(async {
+        let mut r = Rig::new();
+        r.st.gso = true;
+        let iss = r.connect();
+        let mut s = r.sock.take().unwrap();
+        let data: Vec<u8> = (0..150_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        s.write_all(&data).await.unwrap();
+        let (mut raw, room) = (Vec::new(), 502 << 7);
+        let mut fed = 0;
+        while fed < data.len() {
+            let was = raw.len();
+            r.st.flush(Instant::now(), &mut |parts, gso| raw.push((parts.concat(), gso)), false);
+            for (pkt, gso) in &raw[was..] {
+                assert_eq!(*gso, 1460, "размер куска — MSS приложения");
+                let p = packet::parse(pkt).unwrap();
+                assert_eq!(p.total_len, pkt.len());
+                let mut c = Csum::default();
+                c.add(&pkt[12..20]);
+                c.add_u16(6);
+                c.add_u16((pkt.len() - 20) as u16);
+                assert_eq!(pkt[36..38], (!c.finish()).to_be_bytes(), "в поле суммы только псевдозаголовок");
+                let body = &pkt[p.payload_offset..];
+                assert!(body.len() % gso == 0 || fed + body.len() == data.len(), "обрезок только в конце");
+                let mut hdr = [0; packet::TCP_PIECE_HDR];
+                for (i, d) in body.chunks(*gso).enumerate() {
+                    let h = packet::tcp_piece(pkt, &p, i * gso, d.len(), &mut hdr);
+                    let g = got(&[&hdr[..h], d]);
+                    assert_eq!((g.seq, &g.data[..]), (iss + 1 + fed as u32, &data[fed..fed + d.len()]));
+                    fed += d.len();
+                }
+            }
+            assert!(raw.len() - was <= 2, "окно {room} уходит одной-двумя записями");
+            r.feed(seg(TCP_ACK, 1001, iss + 1 + fed as u32, 502, &[], &[]));
+        }
+        assert_eq!(fed, data.len());
+        r.feed(seg(TCP_ACK | TCP_PSH, 1001, iss + 1 + fed as u32, 502, &[], b"ping"));
+        let o = r.flush();
+        assert_eq!((o.len(), o[0].data.len()), (1, 0), "голый ACK с полной суммой");
+        r.sock = Some(s);
     });
 }
 
@@ -590,12 +634,12 @@ fn retransmitted_data_is_acked_at_once() {
         tokio::task::yield_now().await;
         r.feed(seg(TCP_ACK | TCP_PSH, 1001, iss + 1, 502, &[], b"ping"));
         let out = &mut r.out;
-        r.st.flush(Instant::now(), &mut |p| out.push(got(p)), true);
+        r.st.flush(Instant::now(), &mut |p, _| out.push(got(p)), true);
         assert!(r.out.is_empty(), "чистый ACK придержан");
         let s = rd.await.unwrap();
         r.feed(seg(TCP_ACK | TCP_PSH, 1001, iss + 1, 502, &[], b"ping"));
         let out = &mut r.out;
-        r.st.flush(Instant::now(), &mut |p| out.push(got(p)), true);
+        r.st.flush(Instant::now(), &mut |p, _| out.push(got(p)), true);
         let o = std::mem::take(&mut r.out);
         assert_eq!(o.len(), 1, "{o:?}");
         assert_eq!(o[0].ack, 1005);
@@ -697,7 +741,7 @@ fn buffer_caps_shrink_as_the_stack_commits_memory() {
         assert!(sum <= MEM_BUDGET);
         st.conns.clear();
         st.timers.clear();
-        st.flush(Instant::now(), &mut |_| {}, true);
+        st.flush(Instant::now(), &mut |_, _| {}, true);
         assert_eq!(st.committed.get(), 0);
         open(&mut st, 0);
         assert_eq!(caps(&st, 0), (RX_MIN, TX_CAP));
@@ -722,13 +766,13 @@ fn reset_connections_held_by_handlers_still_count_against_the_limit() {
                 break;
             }
             let mut iss = 0;
-            st.flush(Instant::now(), &mut |parts| iss = u32::from_be_bytes(parts.concat()[24..28].try_into().unwrap()), true);
+            st.flush(Instant::now(), &mut |parts, _| iss = u32::from_be_bytes(parts.concat()[24..28].try_into().unwrap()), true);
             match feed(&mut st, seg(TCP_ACK, 1001, iss.wrapping_add(1), 502, &[], b"x")) {
                 Verdict::Accept(s) => held.push(s),
                 _ => panic!("не принято"),
             }
             feed(&mut st, seg(TCP_RST, 1002, 0, 0, &[], &[]));
-            st.flush(Instant::now(), &mut |_| {}, true);
+            st.flush(Instant::now(), &mut |_, _| {}, true);
         }
         assert_eq!(st.conns.len(), 0);
         let full = MEM_FULL / (RX_MIN + TX_CAP);
@@ -754,14 +798,14 @@ fn segment_cap_below_mss_after_nobufs() {
         let p = seg(TCP_SYN, 1000, 0, 65535, &opts, &[]);
         st.input(&p, &packet::parse(&p).unwrap(), Instant::now());
         let mut raw: Vec<Vec<u8>> = Vec::new();
-        st.flush(Instant::now(), &mut |parts| raw.push(parts.concat()), false);
+        st.flush(Instant::now(), &mut |parts, _| raw.push(parts.concat()), false);
         let iss = u32::from_be_bytes(raw[0][24..28].try_into().unwrap());
         let p = seg(TCP_ACK, 1001, iss + 1, 0xffff, &[], &[]);
         let Verdict::Accept(mut s) = st.input(&p, &packet::parse(&p).unwrap(), Instant::now()) else { panic!() };
         st.set_seg_cap(16 * 1024 - 612);
         s.write_all(&vec![7u8; 60_000]).await.unwrap();
         raw.clear();
-        st.flush(Instant::now(), &mut |parts| raw.push(parts.concat()), false);
+        st.flush(Instant::now(), &mut |parts, _| raw.push(parts.concat()), false);
         assert!(raw.len() >= 4, "{} сегментов", raw.len());
         assert!(raw.iter().all(|pk| pk.len() <= 16 * 1024 - 512), "{:?}", raw.iter().map(Vec::len).collect::<Vec<_>>());
         assert_eq!(raw.iter().map(|pk| pk.len() - 40).sum::<usize>(), 60_000);

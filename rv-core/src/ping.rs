@@ -109,7 +109,7 @@ impl ProbeUrl {
         first.alt = list.map(ProbeUrl::parse_one).collect::<Option<_>>()?;
         Some(first)
     }
-    fn parse_one(url: &str) -> Option<ProbeUrl> {
+    pub(crate) fn parse_one(url: &str) -> Option<ProbeUrl> {
         let url = url.trim();
         if url.is_empty() {
             return Some(ProbeUrl::default());
@@ -147,10 +147,9 @@ impl ProbeUrl {
         })
     }
     pub(crate) fn authority(&self) -> String {
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        if self.port == if self.https { 443 } else { 80 } { host } else { format!("{host}:{}", self.port) }
+        rv_net::authority(&self.host, self.port, if self.https { 443 } else { 80 })
     }
-    fn follow(&self, location: &str) -> Option<ProbeUrl> {
+    pub(crate) fn follow(&self, location: &str) -> Option<ProbeUrl> {
         let location = location.split('#').next()?.trim();
         let next = if location.starts_with("http://") || location.starts_with("https://") {
             ProbeUrl::parse_one(location)?
@@ -175,7 +174,7 @@ pub async fn ping_with(profile: &Profile, mode: Mode, protect: Option<Protect>, 
 
 pub async fn ping_url(profile: &Profile, mode: Mode, protect: Option<Protect>, timeout: Duration, url: &ProbeUrl) -> Result<u32, Error> {
     let main = profile.main_outbound().ok_or_else(|| Error::Config("profile has no proxy outbound".into()))?;
-    let candidates = profile.balancer_members();
+    let candidates = crate::tune::members(profile);
     if candidates.len() < 2 {
         return ping_outbound(profile, main, mode, protect, timeout, url).await;
     }
@@ -294,20 +293,43 @@ async fn probe_request(out: &Proxy, url: &ProbeUrl, observatory: bool) -> Result
         )
         .into_bytes()
     };
-    if url.https {
-        let cfg = std::sync::Arc::new(rv_tls::ClientConfig {
-            server_name: url.host.clone(),
-            alpn: vec![b"http/1.1".to_vec()],
-            alpn_override: true,
-            fingerprint: rv_tls::Fingerprint::Chrome,
-            verify: rv_tls::Verify::WebPki,
-        });
-        let mut t = Box::pin(rv_tls::connect(s, cfg)).await?;
-        status_expected(&mut t, &req, url.strict, observatory).await
-    } else {
-        let mut s = s;
-        status_expected(&mut s, &req, url.strict, observatory).await
+    status_expected(&mut secured(s, url).await?, &req, url.strict, observatory).await
+}
+
+pub(crate) async fn secured(s: crate::BoxStream, url: &ProbeUrl) -> Result<crate::BoxStream, Error> {
+    if !url.https {
+        return Ok(s);
     }
+    Ok(Box::new(Box::pin(rv_tls::connect(s, rv_tls::ClientConfig::chrome(&url.host, &[b"http/1.1"]))).await?))
+}
+
+pub(crate) async fn exchange<const CHUNK: usize>(s: &mut crate::BoxStream, req: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    s.write_all(req).await?;
+    s.flush().await?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; CHUNK];
+    while buf.len() < limit {
+        match s.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(m) => buf.extend_from_slice(&chunk[..m]),
+            Err(_) if !buf.is_empty() => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(buf)
+}
+
+pub(crate) fn status_code(head: &[u8]) -> u16 {
+    head.get(9..12).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
+fn no_answer() -> Error {
+    Error::Io(std::io::Error::other("no http response"))
+}
+
+fn unexpected(head: &[u8]) -> Error {
+    let status = String::from_utf8_lossy(&head[..head.len().min(12)]).into_owned();
+    Error::Io(std::io::Error::other(format!("unexpected http status `{status}`")))
 }
 
 #[derive(Default)]
@@ -354,47 +376,9 @@ where
         url.path,
         url.authority()
     );
-    if url.https {
-        let cfg = std::sync::Arc::new(rv_tls::ClientConfig {
-            server_name: url.host.clone(),
-            alpn: vec![b"http/1.1".to_vec()],
-            alpn_override: true,
-            fingerprint: rv_tls::Fingerprint::Chrome,
-            verify: rv_tls::Verify::WebPki,
-        });
-        let mut t = Box::pin(rv_tls::connect(s, cfg)).await?;
-        body_read(&mut t, req.as_bytes(), url, seen).await
-    } else {
-        let mut s = s;
-        body_read(&mut s, req.as_bytes(), url, seen).await
-    }
-}
-
-async fn body_read<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    s: &mut S,
-    req: &[u8],
-    url: &ProbeUrl,
-    seen: &mut Seen,
-) -> Result<Hop, Error> {
-    s.write_all(req).await?;
-    s.flush().await?;
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 8192];
-    let end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        let m = s.read(&mut chunk).await?;
-        if m == 0 || buf.len() > 16 * 1024 {
-            return Err(Error::Io(std::io::Error::other("no http response")));
-        }
-        seen.answered = true;
-        buf.extend_from_slice(&chunk[..m]);
-    };
-    if !buf.starts_with(b"HTTP/") {
-        return Err(Error::Io(std::io::Error::other("no http response")));
-    }
-    let code = buf.get(9..12).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
+    let mut s = secured(s, url).await?;
+    let (buf, end) = answer(&mut s, req.as_bytes(), &mut seen.answered).await?;
+    let code = status_code(&buf);
     if matches!(code, 301 | 302 | 303 | 307 | 308) {
         let head = String::from_utf8_lossy(&buf[..end]);
         let location = head
@@ -405,10 +389,10 @@ async fn body_read<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     }
     if !(200..300).contains(&code) {
-        let status = String::from_utf8_lossy(&buf[..buf.len().min(12)]).into_owned();
-        return Err(Error::Io(std::io::Error::other(format!("unexpected http status `{status}`"))));
+        return Err(unexpected(&buf));
     }
     seen.body = buf.len() - end;
+    let mut chunk = [0u8; 8192];
     while seen.body < url.body as usize {
         let m = s.read(&mut chunk).await?;
         if m == 0 {
@@ -417,6 +401,28 @@ async fn body_read<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         seen.body += m;
     }
     Ok(Hop::Done)
+}
+
+pub(crate) async fn answer(s: &mut crate::BoxStream, req: &[u8], answered: &mut bool) -> Result<(Vec<u8>, usize), Error> {
+    s.write_all(req).await?;
+    s.flush().await?;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let m = s.read(&mut chunk).await?;
+        if m == 0 || buf.len() > 16 * 1024 {
+            return Err(no_answer());
+        }
+        *answered = true;
+        buf.extend_from_slice(&chunk[..m]);
+    };
+    if !buf.starts_with(b"HTTP/") {
+        return Err(no_answer());
+    }
+    Ok((buf, end))
 }
 
 fn late(seen: &Seen, url: &ProbeUrl) -> Error {
@@ -448,32 +454,13 @@ async fn probe_twice(out: &Proxy, url: &ProbeUrl) -> Result<std::time::Duration,
 async fn warm(out: &Proxy, url: &ProbeUrl) -> Result<Option<std::time::Duration>, Error> {
     let s = out.connect(Address::Domain(url.host.clone()), url.port).await?;
     let req = format!("HEAD {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\n\r\n", url.path, url.authority());
-    async fn twice<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-        s: &mut S,
-        req: &[u8],
-        strict: bool,
-    ) -> Result<Option<std::time::Duration>, Error> {
-        head(s, req, strict).await?;
-        let start = Instant::now();
-        Ok(head(s, req, strict).await.ok().map(|_| start.elapsed()))
-    }
-    if url.https {
-        let cfg = std::sync::Arc::new(rv_tls::ClientConfig {
-            server_name: url.host.clone(),
-            alpn: vec![b"http/1.1".to_vec()],
-            alpn_override: true,
-            fingerprint: rv_tls::Fingerprint::Chrome,
-            verify: rv_tls::Verify::WebPki,
-        });
-        let mut t = rv_tls::connect(s, cfg).await?;
-        twice(&mut t, req.as_bytes(), url.strict).await
-    } else {
-        let mut s = s;
-        twice(&mut s, req.as_bytes(), url.strict).await
-    }
+    let mut s = secured(s, url).await?;
+    head(&mut s, req.as_bytes(), url.strict).await?;
+    let start = Instant::now();
+    Ok(head(&mut s, req.as_bytes(), url.strict).await.ok().map(|_| start.elapsed()))
 }
 
-async fn head<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(s: &mut S, req: &[u8], strict: bool) -> Result<(), Error> {
+async fn head(s: &mut crate::BoxStream, req: &[u8], strict: bool) -> Result<(), Error> {
     s.write_all(req).await?;
     s.flush().await?;
     let mut buf = Vec::with_capacity(512);
@@ -481,20 +468,26 @@ async fn head<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(s: &mut S
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") && !buf.windows(2).any(|w| w == b"\n\n") {
         let m = s.read(&mut chunk).await?;
         if m == 0 || buf.len() > 16 * 1024 {
-            return Err(Error::Io(std::io::Error::other("no http response")));
+            return Err(no_answer());
         }
         buf.extend_from_slice(&chunk[..m]);
     }
-    if !buf.starts_with(b"HTTP/") {
-        return Err(Error::Io(std::io::Error::other("no http response")));
+    check(&buf, strict, false)
+}
+
+fn check(head: &[u8], strict: bool, any_status: bool) -> Result<(), Error> {
+    if !head.starts_with(b"HTTP/") {
+        return Err(no_answer());
     }
-    let code = buf.get(9..12).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
-    let ok = if strict { code == 204 } else { (200..400).contains(&code) };
-    if !ok {
-        let status = String::from_utf8_lossy(&buf[..buf.len().min(12)]).into_owned();
-        return Err(Error::Io(std::io::Error::other(format!("unexpected http status `{status}`"))));
-    }
-    Ok(())
+    let code = status_code(head);
+    let ok = if any_status {
+        (100..600).contains(&code)
+    } else if strict {
+        code == 204
+    } else {
+        (200..400).contains(&code)
+    };
+    if ok { Ok(()) } else { Err(unexpected(head)) }
 }
 
 #[cfg(test)]
@@ -518,21 +511,8 @@ async fn status_expected<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
         }
         n += m;
     }
-    if n == 0 || !buf[..n].starts_with(b"HTTP/") {
-        return Err(Error::Io(std::io::Error::other("no http response")));
-    }
-    let code = buf.get(9..n.min(12)).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
-    let ok = if any_status {
-        (100..600).contains(&code)
-    } else if strict {
-        code == 204
-    } else {
-        (200..400).contains(&code)
-    };
-    if !ok {
-        let status = String::from_utf8_lossy(&buf[..n.min(12)]).into_owned();
-        return Err(Error::Io(std::io::Error::other(format!("unexpected http status `{status}`"))));
-    }
+    check(&buf[..n], strict, any_status)?;
+    let code = status_code(&buf[..n]);
     if !any_status && req.starts_with(b"GET ") && !matches!(code, 100..=199 | 204 | 304) {
         let mut head = buf[..n].to_vec();
         let mut chunk = [0u8; 512];
@@ -584,37 +564,11 @@ pub async fn direct(url: &ProbeUrl, protect: Option<Protect>, timeout: Duration)
     );
     let timed_out = || Error::Io(std::io::ErrorKind::TimedOut.into());
     let answer = async {
-        let mut s: crate::BoxStream = Box::new(rv_net::dial_tcp(&url.host, url.port, &opts).await?);
-        if url.https {
-            let cfg = std::sync::Arc::new(rv_tls::ClientConfig {
-                server_name: url.host.clone(),
-                alpn: vec![b"http/1.1".to_vec()],
-                alpn_override: true,
-                fingerprint: rv_tls::Fingerprint::Chrome,
-                verify: rv_tls::Verify::WebPki,
-            });
-            s = Box::new(Box::pin(rv_tls::connect(s, cfg)).await?);
-        }
-        s.write_all(req.as_bytes()).await?;
-        s.flush().await?;
-        let mut buf = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 8192];
-        let end = loop {
-            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i + 4;
-            }
-            let m = s.read(&mut chunk).await?;
-            if m == 0 || buf.len() > 16 * 1024 {
-                return Err(Error::Io(std::io::Error::other("no http response")));
-            }
-            buf.extend_from_slice(&chunk[..m]);
-        };
-        if !buf.starts_with(b"HTTP/") {
-            return Err(Error::Io(std::io::Error::other("no http response")));
-        }
+        let mut s = secured(Box::new(rv_net::dial_tcp(&url.host, url.port, &opts).await?), url).await?;
+        let (buf, end) = answer(&mut s, req.as_bytes(), &mut false).await?;
         let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
         let length = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
-        Ok((s, buf.len() - end, length))
+        Ok::<_, Error>((s, buf.len() - end, length))
     };
     let (mut s, mut got, length) = tokio::time::timeout_at(deadline, answer).await.map_err(|_| timed_out())??;
     let ms = start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
@@ -808,40 +762,25 @@ async fn fetch(out: &Proxy, url: &ProbeUrl) -> Result<Vec<u8>, Error> {
         url.path,
         url.authority()
     );
-    async fn all<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(s: &mut S, req: &[u8]) -> Result<Vec<u8>, Error> {
-        s.write_all(req).await?;
-        s.flush().await?;
-        let mut buf = Vec::with_capacity(1024);
-        let mut chunk = [0u8; 4096];
-        while buf.len() < 16 * 1024 {
-            match s.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(m) => {
-                    buf.extend_from_slice(&chunk[..m]);
-                    if country_code(&buf).is_some() {
-                        break;
-                    }
+    let mut s = secured(s, url).await?;
+    s.write_all(req.as_bytes()).await?;
+    s.flush().await?;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    while buf.len() < 16 * 1024 {
+        match s.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(m) => {
+                buf.extend_from_slice(&chunk[..m]);
+                if country_code(&buf).is_some() {
+                    break;
                 }
-                Err(_) if !buf.is_empty() => break,
-                Err(e) => return Err(e.into()),
             }
+            Err(_) if !buf.is_empty() => break,
+            Err(e) => return Err(e.into()),
         }
-        Ok(buf)
     }
-    if url.https {
-        let cfg = std::sync::Arc::new(rv_tls::ClientConfig {
-            server_name: url.host.clone(),
-            alpn: vec![b"http/1.1".to_vec()],
-            alpn_override: true,
-            fingerprint: rv_tls::Fingerprint::Chrome,
-            verify: rv_tls::Verify::WebPki,
-        });
-        let mut t = Box::pin(rv_tls::connect(s, cfg)).await?;
-        all(&mut t, req.as_bytes()).await
-    } else {
-        let mut s = s;
-        all(&mut s, req.as_bytes()).await
-    }
+    Ok(buf)
 }
 
 fn country_code(resp: &[u8]) -> Option<String> {

@@ -897,11 +897,9 @@ extension_struct! {
         ExtensionType::SignatureAlgorithms =>
             pub(crate) signature_schemes: Option<Vec<SignatureScheme>>,
 
-        /// Certificate signature schemes, separately from CertificateVerify (RFC8446).
         ExtensionType::SignatureAlgorithmsCert =>
             pub(crate) certificate_signature_schemes: Option<Vec<SignatureScheme>>,
 
-        /// Certificate Transparency request, in the opt-in Go ClientHello layout.
         ExtensionType::SCT =>
             pub(crate) signed_certificate_timestamp_request: Option<()>,
 
@@ -980,12 +978,19 @@ extension_struct! {
         /// Encrypted client hello outer extensions (draft-ietf-tls-esni)
         ExtensionType::EncryptedClientHelloOuterExtensions =>
             pub(crate) encrypted_client_hello_outer: Option<Vec<ExtensionType>>,
+
+        #[allow(missing_docs)]
+        ExtensionType::ApplicationSettings =>
+            pub(crate) application_settings: Option<Vec<ProtocolName>>,
     } + {
         /// Order randomization seed.
         pub(crate) order_seed: u16,
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
+
+        #[allow(missing_docs)]
+        pub(crate) shuffle_all: bool,
     }
 }
 
@@ -1018,8 +1023,10 @@ impl ClientExtensions<'_> {
             transport_parameters_draft,
             encrypted_client_hello,
             encrypted_client_hello_outer,
+            application_settings,
             order_seed,
             contiguous_extensions,
+            shuffle_all,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1048,14 +1055,22 @@ impl ClientExtensions<'_> {
             transport_parameters_draft: transport_parameters_draft.map(|x| x.into_owned()),
             encrypted_client_hello,
             encrypted_client_hello_outer,
+            application_settings,
             order_seed,
             contiguous_extensions,
+            shuffle_all,
         }
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
         let mut exts = self.order_insensitive_extensions_in_random_order();
         exts.extend(&self.contiguous_extensions);
+        if self.shuffle_all {
+            if self.preshared_key_offer.is_some() {
+                exts.push(ExtensionType::PreSharedKey);
+            }
+            return exts;
+        }
 
         if self
             .encrypted_client_hello_outer
@@ -1090,12 +1105,13 @@ impl ClientExtensions<'_> {
 
         // Remove extensions which have specific order requirements.
         order.retain(|ext| {
-            !(matches!(
-                ext,
-                ExtensionType::PreSharedKey
-                    | ExtensionType::EncryptedClientHello
-                    | ExtensionType::EncryptedClientHelloOuterExtensions
-            ) || self.contiguous_extensions.contains(ext))
+            !(matches!(ext, ExtensionType::PreSharedKey)
+                || !self.shuffle_all
+                    && matches!(
+                        ext,
+                        ExtensionType::EncryptedClientHello | ExtensionType::EncryptedClientHelloOuterExtensions
+                    )
+                || self.contiguous_extensions.contains(ext))
         });
 
         order.sort_by_cached_key(|new_ext| {

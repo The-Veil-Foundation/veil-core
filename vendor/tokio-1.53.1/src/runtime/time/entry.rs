@@ -522,11 +522,6 @@ impl TimerEntry {
     pub(crate) fn reset(self: Pin<&mut Self>, deadline: Instant) {
         let tick = self.driver().time_source().deadline_to_tick(deadline);
 
-        // ryNet (battery patch): a later deadline is re-filed right away. Upstream only moves the
-        // expiration forward here and leaves the entry in the wheel at the old tick, so the thread
-        // wakes up at the old deadline just to re-file it: one wakeup per postponement episode
-        // (for example a QUIC loss-detection timer replaced by the keep-alive after an ACK).
-        // The wheel is driven by this same thread here, so re-filing is a cheap O(1) operation.
         if self.inner.registered_when() == tick && self.inner.extend_expiration(tick).is_ok() {
             return;
         }

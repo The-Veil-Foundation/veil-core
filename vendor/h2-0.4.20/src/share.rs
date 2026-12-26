@@ -586,10 +586,8 @@ impl Ping {
     /// The payload is "opaque", such that it shouldn't be depended on.
     ///
     /// [`PingPong`]: struct.PingPong.html
-    /// Create a PING with an application-selected opaque payload.
     pub fn with_payload(payload: [u8; 8]) -> Ping { Ping { payload } }
 
-    /// Create a PING using the default opaque payload.
     pub fn opaque() -> Ping {
         Ping { payload: crate::frame::Ping::USER }
     }

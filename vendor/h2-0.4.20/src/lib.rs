@@ -80,7 +80,6 @@
 
 #![deny(
     missing_debug_implementations,
-    missing_docs,
     clippy::missing_safety_doc,
     clippy::undocumented_unsafe_blocks
 )]

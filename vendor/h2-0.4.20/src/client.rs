@@ -349,7 +349,6 @@ pub struct Builder {
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
 
-    /// Когда возвращать окно приёма (WINDOW_UPDATE).
     window_refresh: crate::WindowRefresh,
 }
 
@@ -1085,7 +1084,6 @@ impl Builder {
         self
     }
 
-    /// Когда возвращать окно приёма: частоту WINDOW_UPDATE видно по длинам записей TLS.
     pub fn window_refresh(&mut self, refresh: crate::WindowRefresh) -> &mut Self {
         self.window_refresh = refresh;
         self
@@ -1434,14 +1432,10 @@ where
         Ok(())
     }
 
-    /// Вернуть серверу всё принятое окно соединения одним WINDOW_UPDATE до ближайшего PING и
-    /// SETTINGS, без порога: так grpc-go делает перед BDP-пингом и при росте окна.
     pub fn flush_receive_window(&mut self) {
         self.inner.flush_receive_window();
     }
 
-    /// Окно приёма соединения растёт до `size`: серверу уходит один WINDOW_UPDATE ровно на прирост
-    /// до ближайшего PING и SETTINGS (grpc-go `updateFlowControl`).
     pub fn widen_receive_window(&mut self, size: u32) {
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.widen_receive_window(size);

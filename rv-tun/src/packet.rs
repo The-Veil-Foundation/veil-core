@@ -7,6 +7,8 @@ pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_ICMPV6: u8 = 58;
 
+const LOCAL_HOPS: u8 = 64;
+
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
 pub const TCP_RST: u8 = 0x04;
@@ -24,6 +26,13 @@ pub struct Parsed {
     pub dst_port: u16,
     pub tcp_flags: u8,
     pub payload_offset: usize,
+    pub hops: u8,
+}
+
+impl Parsed {
+    pub fn forwarded_flow(&self) -> bool {
+        self.hops != LOCAL_HOPS && (self.proto == PROTO_UDP || (self.proto == PROTO_TCP && self.tcp_flags & (TCP_SYN | TCP_ACK) == TCP_SYN))
+    }
 }
 
 pub fn parse(pkt: &[u8]) -> Option<Parsed> {
@@ -113,6 +122,7 @@ pub fn parse(pkt: &[u8]) -> Option<Parsed> {
         dst_port: dport,
         tcp_flags: flags,
         payload_offset: payload,
+        hops: if version == 4 { pkt[8] } else { pkt[7] },
     })
 }
 
@@ -253,6 +263,27 @@ pub fn build_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8], out: &mut Vec
     }
 }
 
+fn reply_ip(orig: &[u8], proto: u8, out: &mut [u8]) {
+    let len = out.len();
+    if orig[0] >> 4 == 4 {
+        out[0] = 0x45;
+        out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        out[8] = 64;
+        out[9] = proto;
+        out[12..16].copy_from_slice(&orig[16..20]);
+        out[16..20].copy_from_slice(&orig[12..16]);
+        let c = checksum(&out[..20]);
+        out[10..12].copy_from_slice(&c.to_be_bytes());
+    } else {
+        out[0] = 0x60;
+        out[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        out[6] = proto;
+        out[7] = 64;
+        out[8..24].copy_from_slice(&orig[24..40]);
+        out[24..40].copy_from_slice(&orig[8..24]);
+    }
+}
+
 pub fn build_port_unreachable(orig: &[u8], p: &Parsed, out: &mut Vec<u8>) {
     out.clear();
     let n = p.total_len.min(orig.len());
@@ -260,29 +291,17 @@ pub fn build_port_unreachable(orig: &[u8], p: &Parsed, out: &mut Vec<u8>) {
         let q = (p.ip_header_len + 8).min(n);
         let total = 28 + q;
         out.resize(total, 0);
-        out[0] = 0x45;
-        out[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-        out[8] = 64;
-        out[9] = 1;
-        out[12..16].copy_from_slice(&orig[16..20]);
-        out[16..20].copy_from_slice(&orig[12..16]);
+        reply_ip(orig, PROTO_ICMP, out);
         out[20] = 3;
         out[21] = 3;
         out[28..].copy_from_slice(&orig[..q]);
         let c = checksum(&out[20..]);
         out[22..24].copy_from_slice(&c.to_be_bytes());
-        let c = checksum(&out[..20]);
-        out[10..12].copy_from_slice(&c.to_be_bytes());
     } else {
         let q = n.min(1232);
         let total = 48 + q;
         out.resize(total, 0);
-        out[0] = 0x60;
-        out[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
-        out[6] = 58;
-        out[7] = 64;
-        out[8..24].copy_from_slice(&orig[24..40]);
-        out[24..40].copy_from_slice(&orig[8..24]);
+        reply_ip(orig, PROTO_ICMPV6, out);
         out[40] = 1;
         out[41] = 4;
         out[48..].copy_from_slice(&orig[..q]);
@@ -305,23 +324,7 @@ pub fn build_tcp_rst(orig: &[u8], p: &Parsed, out: &mut Vec<u8>) {
         if flags & TCP_ACK != 0 { (ack_in, 0, TCP_RST) } else { (0, seq.wrapping_add(seg), TCP_RST | TCP_ACK) };
     let ip = if p.version == 4 { 20 } else { 40 };
     out.resize(ip + 20, 0);
-    if p.version == 4 {
-        out[0] = 0x45;
-        out[2..4].copy_from_slice(&((ip + 20) as u16).to_be_bytes());
-        out[8] = 64;
-        out[9] = PROTO_TCP;
-        out[12..16].copy_from_slice(&orig[16..20]);
-        out[16..20].copy_from_slice(&orig[12..16]);
-        let c = checksum(&out[..20]);
-        out[10..12].copy_from_slice(&c.to_be_bytes());
-    } else {
-        out[0] = 0x60;
-        out[4..6].copy_from_slice(&20u16.to_be_bytes());
-        out[6] = PROTO_TCP;
-        out[7] = 64;
-        out[8..24].copy_from_slice(&orig[24..40]);
-        out[24..40].copy_from_slice(&orig[8..24]);
-    }
+    reply_ip(orig, PROTO_TCP, out);
     out[ip..ip + 2].copy_from_slice(&p.dst_port.to_be_bytes());
     out[ip + 2..ip + 4].copy_from_slice(&p.src_port.to_be_bytes());
     out[ip + 4..ip + 8].copy_from_slice(&rst_seq.to_be_bytes());
@@ -433,6 +436,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_new_flows_of_other_devices_count_as_forwarded() {
+        for (a, b, at) in [("192.168.43.7:40000", "192.0.2.1:443", 8), ("[2001:db8::1]:40000", "[2001:db8::2]:443", 7)] {
+            let mut udp = Vec::new();
+            build_udp(a.parse().unwrap(), b.parse().unwrap(), b"x", &mut udp);
+            for (hops, want) in [(64, false), (63, true), (127, true)] {
+                udp[at] = hops;
+                let p = parse(&udp).unwrap();
+                assert_eq!(p.forwarded_flow(), want, "{a} {hops}");
+                assert_eq!(Parsed { proto: PROTO_TCP, tcp_flags: TCP_SYN, ..p }.forwarded_flow(), want);
+                assert!(!Parsed { proto: PROTO_TCP, tcp_flags: TCP_ACK, ..p }.forwarded_flow());
+                assert!(!Parsed { proto: PROTO_TCP, tcp_flags: TCP_SYN | TCP_ACK, ..p }.forwarded_flow());
+            }
+        }
+    }
 
     #[test]
     fn tcp_pieces_are_valid_segments() {

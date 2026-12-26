@@ -9,6 +9,7 @@ bytes = "1.12.1"
 h2 = "0.4.20"
 http = "1.5.0"
 rv-tls = { path = "../rv-tls" }
+rv-stats = { path = "../rv-stats" }
 libc = "0.2.189"
 ring = "0.17.14"
 socket2 = { version = "0.6.5", features = ["all"] }

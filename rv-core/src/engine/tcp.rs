@@ -57,6 +57,8 @@ impl Engine {
             let _ = local.flush().await;
         }
         let host = domain.clone().unwrap_or_default();
+        let (app, site) = (process.as_deref().unwrap_or_default(), if host.is_empty() { dst.ip().to_string() } else { host.clone() });
+        let counted = crate::traffic::open(app, &site, target(&out, &trace));
         let smart = match &self.smart_fallback {
             Some(Out::Proxy(p)) if trace.last.as_deref() == Some(SMART_DIRECT) => Some(p.clone()),
             _ => None,
@@ -200,6 +202,10 @@ impl Engine {
             setup = Some(t0.elapsed());
             let (upload, download) = route_slots(is_direct, fell_back.get());
             rv_stats::add(upload, first.len() as u64);
+            counted.fetch_add(first.len() as u64, Relaxed);
+            if fell_back.get() {
+                crate::traffic::moved(app, &site, "proxy");
+            }
             drop(first);
             let relay_t0 = Instant::now();
             let proxied = is_proxy || fell_back.get();
@@ -209,7 +215,7 @@ impl Engine {
                     self.note_proxy(true);
                 }
             };
-            let r = crate::pipe::copy(&mut local, &mut FirstData { inner: &mut remote, upload, download, on: Some(got) }, self.conn_idle).await;
+            let r = crate::pipe::copy(&mut local, &mut FirstData { inner: &mut remote, bytes: &counted, upload, download, on: Some(got) }, self.conn_idle).await;
             idle = r.idle;
             let sent = r.up + n as u64;
             bytes = (sent, r.down);
@@ -226,17 +232,17 @@ impl Engine {
             if is_proxy {
                 let now = Instant::now();
                 note_served(r.down > 0);
-                let refused = server_refused(&r);
+                let empty = empty_close(&r, sent, relay_t0.elapsed());
+                let refused = refusal(&r, empty);
                 let alive = self.proxy_alive.get().is_some_and(|t| now.saturating_duration_since(t) < PROXY_ALIVE);
                 self.note_refused(&refused_key, refused);
                 if r.down > 0 {
                     self.empty_clear(&refused_key);
                 } else {
-                    let empty = empty_close(&r, sent, relay_t0.elapsed());
                     if empty {
                         refused_log.set(Some(self.empty_hit(&app_key(), now)));
                     }
-                    if !alive && sent > 0 && !r.idle && (empty || refused) {
+                    if !alive && sent > 0 && !r.idle && (empty || refused.is_some()) {
                         self.note_proxy(false);
                     }
                 }

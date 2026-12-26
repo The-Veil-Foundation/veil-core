@@ -83,7 +83,6 @@ pub struct Config {
     /// Connection-level budget policy for DATA framing overhead.
     pub(crate) data_frame_budget: DataFrameBudget,
 
-    /// Когда возвращать окно приёма (WINDOW_UPDATE).
     pub window_refresh: WindowRefresh,
 }
 

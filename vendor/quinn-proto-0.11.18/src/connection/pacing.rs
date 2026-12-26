@@ -62,7 +62,6 @@ impl Pacer {
         window: u64, now: Instant, rate: Option<u64>,
     ) -> Option<Instant> {
         if let Some(rate) = rate.filter(|r| *r > 0) {
-            // A cwnd of 2*rate*RTT permits loss recovery; it must not multiply the rate.
             self.capacity = (rate / 500).clamp(10 * mtu as u64, 256 * mtu as u64);
             let elapsed = now.checked_duration_since(self.prev).unwrap_or_default();
             self.tokens = self.tokens.min(self.capacity).saturating_add(

@@ -81,7 +81,7 @@ fn parse(raw: &[u8]) -> Hello {
                 grease_values.push(body.to_vec());
                 hex_bytes(body)
             }
-            10 => normalized_values(body),
+            10 | 13 => normalized_values(body),
             43 => {
                 let n = body[0] as usize;
                 let vals: Vec<_> = body[1..1 + n].as_chunks::<2>().0.iter().map(|p| tag(u16::from_be_bytes([p[0], p[1]]))).collect();
@@ -288,8 +288,9 @@ fn utls_websocket_alpn() {
 fn xray_fingerprint_names() {
     use Fingerprint::*;
     for (n, f) in [
-        ("chrome", Chrome),
-        ("", Chrome),
+        ("chrome", Chrome155),
+        ("", Chrome155),
+        ("HelloChrome_155", Chrome155),
         ("firefox", Firefox),
         ("safari", Safari),
         ("ios", Ios),
@@ -297,7 +298,7 @@ fn xray_fingerprint_names() {
         ("qq", Qq),
         ("HelloChrome_133", Chrome),
         ("HelloIOS_14", Ios),
-        ("HelloChrome_Auto", Chrome),
+        ("HelloChrome_Auto", Chrome155),
         ("HelloFirefox_148", Firefox),
         ("HelloIOS_Auto", Ios),
         ("hellosafari_26_3", Safari),
@@ -323,6 +324,7 @@ fn modern_xray_templates_match_utls() {
     for (name, alias, shuffled) in [
         ("chrome120", "HelloChrome_120", true),
         ("chrome131", "HelloChrome_131", true),
+        ("chrome155", "HelloChrome_155", true),
         ("firefox120", "HelloFirefox_120", false),
         ("ios13", "HelloIOS_13", false),
         ("edge106", "HelloEdge_106", false),
@@ -374,6 +376,7 @@ fn random_uses_xray_modern_pool() {
         "HelloChrome_120",
         "HelloChrome_131",
         "HelloChrome_133",
+        "HelloChrome_155",
         "HelloIOS_13",
         "HelloIOS_14",
         "HelloEdge_106",

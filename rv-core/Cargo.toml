@@ -12,6 +12,7 @@ blake3 = { version = "1", default-features = false }
 aes = "0.9.3"
 ctr = "0.10.1"
 ml-kem = "0.3.2"
+brotli-decompressor = "6.0.0"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom"] }
 md-5 = "0.11.0"
 bytes = "1.12.1"
@@ -41,15 +42,21 @@ tracing = "0.1.44"
 ml-dsa = "0.1.1"
 rv-plugin-abi = { path = "../rv-plugin-abi", optional = true }
 wasmi = { version = "2.0.0", default-features = false, features = ["std", "validate", "portable-dispatch"], optional = true }
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
-petrified = { version = "0.1.1", default-features = false, features = ["std", "fast"] }
-yggdrasil-proto = "0.1.0"
-hex = "0.4.3"
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"], optional = true }
+petrified = { version = "0.1.1", default-features = false, features = ["std", "fast"], optional = true }
+yggdrasil-proto = { version = "0.1.0", optional = true }
+hex = { version = "0.4.3", optional = true }
 chacha20 = { version = "0.10.2", features = ["xchacha"], optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 
 [features]
-plugins = ["dep:rv-plugin-abi", "dep:wasmi", "dep:chacha20", "dep:serde"]
+default = ["anytls", "tuic", "wireguard", "yggdrasil"]
+anytls = []
+tuic = []
+wireguard = ["dep:smoltcp"]
+yggdrasil = ["dep:smoltcp", "dep:petrified", "dep:yggdrasil-proto", "dep:hex"]
+low-memory = []
+plugins = ["dep:rv-plugin-abi", "dep:wasmi", "dep:smoltcp", "dep:chacha20", "dep:serde"]
 
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["test-util"] }

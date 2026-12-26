@@ -83,6 +83,7 @@ impl Client {
                 allow_insecure: false,
                 pinned_sha256: Vec::new(),
                 verify_names: Vec::new(),
+                ech: String::new(),
             };
             stream_cfg.security = Security::Tls(tls);
         }

@@ -19,6 +19,7 @@ use crate::{BoxStream, Error, Proxy};
 const KEEPALIVE_IDLE_MIN: u32 = 60;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const KEEPALIVE_IDLE_MIN: u32 = 0;
+const MASK_TIMEOUT: Duration = Duration::from_secs(16);
 
 pub enum Transport {
     Tcp(Coalesced),
@@ -66,10 +67,40 @@ pub struct Dialer {
     pub port: u16,
     dial: DialOptions,
     fragment: Option<FragmentConfig>,
+    masks: Vec<(bool, Arc<rv_config::custom::Tcp>)>,
     via: Option<Rc<Proxy>>,
     via_ip: bool,
     pub tls: Option<Arc<TlsConfig>>,
     pub reality: bool,
+    reality_fallback: Option<String>,
+}
+
+static REALITY_MODERN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn reality_modern(key: &str, set: Option<bool>) -> bool {
+    let mut m = REALITY_MODERN.lock().unwrap_or_else(|e| e.into_inner());
+    match set {
+        Some(true) => m.insert(key.to_string()),
+        Some(false) => m.remove(key),
+        None => m.contains(key),
+    }
+}
+
+struct ModernGuard<'a>(Option<&'a str>);
+
+impl Drop for ModernGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.0 {
+            reality_modern(key, Some(false));
+        }
+    }
+}
+
+fn with_fingerprint(cfg: &TlsConfig, fingerprint: Fingerprint) -> Arc<TlsConfig> {
+    let mut c = cfg.clone();
+    c.fingerprint = fingerprint;
+    Arc::new(c)
 }
 
 impl Dialer {
@@ -126,9 +157,17 @@ impl Dialer {
             },
         };
         let mut fragment = fragment;
-        for m in &stream.finalmask.tcp {
+        let mut cut = fragment.is_some();
+        let mut masks = Vec::new();
+        let own = &stream.finalmask.tcp;
+        let entry = so.dialer_proxy.as_ref().and_then(|dp| profile.outbound(dp)).filter(|o| matches!(o.kind, OutboundKind::Freedom(_)));
+        for (n, m) in own.iter().chain(entry.iter().flat_map(|o| &o.stream.finalmask.tcp)).enumerate() {
+            cut &= n < own.len();
             match m {
+                rv_config::TcpMask::Custom(c) => masks.push((cut, c.clone())),
                 rv_config::TcpMask::Fragment(f) => {
+                    cut = false;
+                    masks.iter_mut().for_each(|m| m.0 = true);
                     fragment = Some(FragmentConfig {
                         packets: f.packets,
                         lengths: f.lengths.clone(),
@@ -141,6 +180,7 @@ impl Dialer {
                 }
             }
         }
+        masks.reverse();
         let (tls, reality) = match &stream.security {
             Security::None => (None, false),
             Security::Tls(t) => (
@@ -175,7 +215,11 @@ impl Dialer {
                 true,
             ),
         };
-        Ok(Self { address: address.to_string(), port, dial, fragment, via, via_ip: so.dialer_proxy_ip, tls, reality })
+        let reality_fallback = match (&stream.security, &tls) {
+            (Security::Reality(r), Some(t)) if !t.fingerprint.offers_hybrid_share() => Some(format!("{address}:{port}:{}", crate::hex(&r.public_key))),
+            _ => None,
+        };
+        Ok(Self { address: address.to_string(), port, dial, fragment, masks, via, via_ip: so.dialer_proxy_ip, tls, reality, reality_fallback })
     }
 
     pub fn with_alpn(&self, alpn: &[&[u8]]) -> Self {
@@ -204,6 +248,32 @@ impl Dialer {
     }
 
     pub async fn tcp(&self) -> io::Result<Transport> {
+        if self.masks.is_empty() {
+            return self.open().await;
+        }
+        tokio::time::timeout(self.dial.timeout.unwrap_or(MASK_TIMEOUT), Box::pin(self.masked()))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP dial timed out"))?
+    }
+
+    async fn masked(&self) -> io::Result<Transport> {
+        let mut t = self.open().await?;
+        let ends = match &t {
+            Transport::Tcp(s) => (s.get_ref().local_addr()?, s.get_ref().peer_addr()?),
+            Transport::Fragmented(s) => (s.get_ref().get_ref().local_addr()?, s.get_ref().get_ref().peer_addr()?),
+            Transport::Chained(_) => (([0, 0, 0, 0], 0).into(), ([0, 0, 0, 0], 0).into()),
+        };
+        crate::stage::set("mask");
+        for (cut, m) in &self.masks {
+            match &mut t {
+                Transport::Fragmented(s) if !cut => super::custom::handshake(s.get_mut(), m, ends).await?,
+                t => super::custom::handshake(t, m, ends).await?,
+            }
+        }
+        Ok(t)
+    }
+
+    async fn open(&self) -> io::Result<Transport> {
         if let Some(via) = &self.via {
             let dest = if matches!(self.dial.family, Family::V4 { force: true }) {
                 let ips = rv_net::resolve_protected(&self.address, self.dial.protect.as_ref()).await?;
@@ -235,7 +305,13 @@ impl Dialer {
     }
 
     pub async fn tls(&self) -> Result<rv_tls::TlsStream<Transport>, Error> {
-        let cfg = self.tls.clone().ok_or_else(|| Error::Config("tls is not configured".into()))?;
+        let mut cfg = self.tls.clone().ok_or_else(|| Error::Config("tls is not configured".into()))?;
+        let fallback = self.reality_fallback.as_deref();
+        let mut guard = ModernGuard(None);
+        if let Some(key) = fallback.filter(|k| reality_modern(k, None)) {
+            cfg = with_fingerprint(&cfg, Fingerprint::Chrome155);
+            guard.0 = Some(key);
+        }
         const REALITY_TRIES: usize = 4;
         let mut attempt = 1;
         loop {
@@ -269,7 +345,23 @@ impl Dialer {
                 Err(rv_tls::Error::Protocol(_) | rv_tls::Error::Record(_) | rv_tls::Error::Alert(_)) => self.reality,
                 _ => false,
             };
+            let modern = cfg.fingerprint == Fingerprint::Chrome155;
+            if let Some(key) = fallback.filter(|_| modern && tls.is_ok()) {
+                reality_modern(key, Some(true));
+                guard.0 = None;
+            }
             match tls {
+                Err(rv_tls::Error::RealityAuth | rv_tls::Error::BadCertificate(_)) if fallback.is_some() && !modern && attempt < REALITY_TRIES => {
+                    tracing::info!(
+                        target: "rv::dial",
+                        "{}:{} reality refused {:?}, retrying as chrome 155",
+                        self.address,
+                        self.port,
+                        cfg.fingerprint
+                    );
+                    cfg = with_fingerprint(&cfg, Fingerprint::Chrome155);
+                    attempt += 1;
+                }
                 Err(_) if retry && attempt < REALITY_TRIES => {
                     use ring::rand::SecureRandom;
                     let mut jitter = [0; 2];
@@ -385,6 +477,41 @@ mod udp_ip_tests {
         assert!(udp_ip(&ips, Family::V6First).unwrap().is_ipv6());
         assert_eq!(udp_ip(&ips[..1], Family::V6 { force: true }), None);
         assert!(udp_ip(&ips[..1], Family::V6 { force: false }).unwrap().is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn header_masks_and_fragment_keep_the_order_of_xray() {
+        use tokio::io::AsyncReadExt;
+        let head = |s: &str| serde_json::json!({"type": "header-custom", "settings": {"clients": [[{"packet": s, "type": "str"}]]}});
+        let cut = serde_json::json!({"type": "fragment", "settings": {"packets": "1-9", "length": "3", "delay": "60"}});
+        let freedom = serde_json::json!({"protocol": "freedom", "tag": "cut", "settings": {"fragment": {"packets": "1-9", "length": "3", "interval": "60"}}});
+        let mut masked = freedom.clone();
+        (masked["tag"], masked["streamSettings"]) = ("masked".into(), serde_json::json!({"finalmask": {"tcp": [head("freedom")]}}));
+        for (masks, via, first) in [
+            (vec![head("outer!"), head("inner!")], "", "inner!"),
+            (vec![head("outer!"), cut.clone()], "", "out"),
+            (vec![cut.clone(), head("inner!")], "", "inner!"),
+            (vec![head("outer!")], "cut", "out"),
+            (vec![head("outer!")], "masked", "freedo"),
+        ] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let config = serde_json::json!({"outbounds": [{"protocol": "trojan", "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": "x"}]},
+                "streamSettings": {"finalmask": {"tcp": masks}, "sockopt": {"dialerProxy": via}}}, freedom, masked]});
+            let p = rv_config::parse_subscription(&config.to_string()).unwrap().remove(0);
+            let d = super::Dialer::new(&p, &p.main_outbound().unwrap().stream, "127.0.0.1", port, None).unwrap();
+            let peer = async {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut b = [0; 6];
+                let n = s.read(&mut b).await.unwrap();
+                assert_eq!(&b[..n], first.as_bytes(), "{masks:?} {via}");
+                let mut rest = Vec::new();
+                s.read_to_end(&mut rest).await.unwrap();
+                let sent = 6 * masks.iter().filter(|m| m["type"] == "header-custom").count() + if via == "masked" { 7 } else { 0 };
+                assert_eq!(n + rest.len(), sent);
+            };
+            tokio::join!(async { drop(d.tcp().await.unwrap()) }, peer);
+        }
     }
 
     #[test]

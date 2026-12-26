@@ -15,15 +15,13 @@ pub use new_reno::{NewReno, NewRenoConfig};
 
 /// Common interface for different congestion controllers
 pub trait Controller: Send + Sync {
-    /// Whether another datagram fits the controller's admission policy. The default
-    /// preserves Quinn's strict window bound; Go-compatible controllers may allow overshoot.
     fn can_send(&self, in_flight: u64, next_datagram: u64) -> bool {
         in_flight.saturating_add(next_datagram) < self.window()
     }
 
     /// One or more packets were just sent
     #[allow(unused_variables)]
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64, in_flight: Option<u64>) {}
 
     /// Packet deliveries were confirmed
     ///
@@ -65,10 +63,8 @@ pub trait Controller: Send + Sync {
         lost_bytes: u64,
     );
 
-    /// Exact number of packets in a loss batch (excluding ECN and MTU probes).
     fn on_packets_lost(&mut self, _now: Instant, _packets: u64) {}
 
-    /// Explicit pacing rate in bytes/s; None retains Quinn's window-based pacer.
     fn pacing_rate(&self) -> Option<u64> { None }
 
     /// The known MTU for the current network path has been updated

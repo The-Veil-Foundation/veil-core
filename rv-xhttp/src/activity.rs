@@ -387,6 +387,9 @@ pub(crate) struct Estimator {
     max_bandwidth: f64,
 }
 impl Estimator {
+    pub fn limited(current: u32, sample: u64) -> bool {
+        sample as f64 >= 0.66 * current as f64
+    }
     pub fn update(&mut self, current: u32, sample: u64, rtt: Duration) -> u32 {
         self.samples += 1;
         let rtt = rtt.as_secs_f64().max(1e-9);
@@ -397,7 +400,7 @@ impl Estimator {
         }
         let bandwidth = sample as f64 / (self.rtt * 1.5);
         self.max_bandwidth = self.max_bandwidth.max(bandwidth);
-        if sample as f64 >= 0.66 * current as f64 && bandwidth == self.max_bandwidth {
+        if Self::limited(current, sample) && bandwidth == self.max_bandwidth {
             current.max(sample.saturating_mul(2).min(BDP_LIMIT as u64) as u32)
         } else {
             current

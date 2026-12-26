@@ -20,6 +20,7 @@ pub struct BasicProxy {
     version: Option<SocksVersion>,
     protect: Option<Protect>,
     family: rv_config::Family,
+    udp_mask: bool,
 }
 
 fn invalid(s: &str) -> io::Error {
@@ -44,7 +45,7 @@ impl BasicProxy {
             }
         }
         let stream = Stream::new(profile, &ob, &server.address, server.port, protect.clone())?;
-        Ok(Self { stream, server, version, protect, family: ob.stream.sockopt.family })
+        Ok(Self { stream, server, version, protect, family: ob.stream.sockopt.family, udp_mask: ob.stream.finalmask.custom_udp() })
     }
 
     pub fn udp_allowed(&self) -> bool {
@@ -80,6 +81,9 @@ impl BasicProxy {
     ) -> Result<(), Error> {
         if !self.udp_allowed() {
             return Err(Error::Unsupported("UDP requires unchained SOCKS5".into()));
+        }
+        if self.udp_mask {
+            return Err(Error::Unsupported("finalmask udp header-custom over SOCKS5".into()));
         }
         let (mut control, bound, port) = tokio::time::timeout(Duration::from_secs(10), async {
             let mut control = self.stream.open().await?;
@@ -133,11 +137,9 @@ impl BasicProxy {
                 }
                 _ = control.read(&mut closed) => return Ok(()),
                 _ = &mut idle => {
-                    let deadline = last + UDP_IDLE;
-                    if tokio::time::Instant::now() >= deadline {
+                    if crate::udp_expired(last, idle.as_mut(), UDP_IDLE) {
                         return Ok(());
                     }
-                    idle.as_mut().reset(deadline);
                 }
             }
         }
@@ -305,11 +307,7 @@ fn udp_packet(dest: SocketAddr, data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = vec![0, 0, 0];
-    let addr = match dest.ip() {
-        IpAddr::V4(a) => Address::Ipv4(a.octets()),
-        IpAddr::V6(a) => Address::Ipv6(a.octets()),
-    };
-    put_addr(&mut out, &addr, dest.port());
+    put_addr(&mut out, &Address::from_ip(dest.ip()), dest.port());
     out.extend_from_slice(data);
     Some(out)
 }

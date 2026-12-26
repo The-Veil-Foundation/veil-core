@@ -134,6 +134,8 @@ pub struct Connection {
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     rng: StdRng,
+    chrome_head_tail: u8,
+    pub(super) chrome_last_padding: u64,
     crypto: Box<dyn crypto::Session>,
     /// The CID we initially chose, for use during the handshake
     handshake_cid: ConnectionId,
@@ -270,6 +272,7 @@ impl Connection {
         let side = connection_side.side();
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
+            next_packet_number: u64::from(endpoint_config.chrome_parrot && side.is_client()),
             ..PacketSpace::new(now)
         };
         let state = State::Handshake(state::Handshake {
@@ -283,6 +286,8 @@ impl Connection {
             crypto,
             handshake_cid: loc_cid,
             rem_handshake_cid: rem_cid,
+            chrome_head_tail: 0,
+            chrome_last_padding: 0,
             local_cid_state: CidState::new(
                 cid_gen.cid_len(),
                 cid_gen.cid_lifetime(),
@@ -467,10 +472,6 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
-        // quic-go checks the idle timeout before sending unless a keep-alive is due: nothing goes
-        // out once the idle deadline has passed, so neither an application write nor a deferred
-        // MTU probe revives a connection the peer has already dropped. The Quinn driver transmits
-        // before it handles timers; the Idle timer closes the connection right after.
         if self.endpoint_config.quic_go_compat
             && !self.state.is_closed()
             && self.timers.is_expired(Timer::Idle, now)
@@ -478,7 +479,10 @@ impl Connection {
         {
             return None;
         }
-        let max_datagrams = match self.config.enable_segmentation_offload {
+        let chrome_handshake = self.endpoint_config.chrome_parrot
+            && self.side.is_client()
+            && (self.spaces[SpaceId::Initial].crypto.is_some() || self.spaces[SpaceId::Handshake].crypto.is_some());
+        let max_datagrams = match self.config.enable_segmentation_offload && !chrome_handshake {
             false => 1,
             true => max_datagrams,
         };
@@ -492,6 +496,8 @@ impl Connection {
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
         }
+
+        let in_flight = self.path.in_flight.bytes;
 
         // If we need to send a probe, make sure we have something to send.
         for space in SpaceId::iter() {
@@ -535,8 +541,6 @@ impl Connection {
         let mut coalesce = true;
         let mut builder_storage: Option<PacketBuilder> = None;
         let mut sent_frames = None;
-        // quic-go: клиентский Initial в общей датаграмме забирает весь её паддинг (сразу после
-        // ACK). Его шифруем, когда пакеты за ним готовы и известен их размер.
         let mut go_initial: Option<(PacketBuilder, Option<SentFrames>, usize)> = None;
         let mut discard_initial = false;
         let mut pad_datagram = false;
@@ -776,7 +780,6 @@ impl Connection {
                         && self.endpoint_config.quic_go_compat
                         && self.side.is_client()
                     {
-                        // Место под тег оставляем, чтобы следующие пакеты его не заняли.
                         let end = buf.len();
                         buf.resize(end + builder.tag_len, 0);
                         go_initial = Some((builder, sent_frames.take(), end));
@@ -799,7 +802,6 @@ impl Connection {
                 // A client stops both sending and processing Initial packets when it
                 // sends its first Handshake packet.
                 if go_initial.is_some() {
-                    // Ключи ещё нужны отложенному Initial: сбросим после него.
                     discard_initial = true;
                 } else {
                     self.discard_space(now, SpaceId::Initial);
@@ -824,7 +826,7 @@ impl Connection {
                 ack_eliciting,
                 self,
             )?);
-            coalesce = coalesce && !builder.short_header;
+            coalesce = coalesce && !builder.short_header && !(self.endpoint_config.chrome_parrot && self.side.is_client());
 
             // https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
             pad_datagram |=
@@ -987,7 +989,12 @@ impl Connection {
             }
             self.path
                 .congestion
-                .on_sent(now, buf.len() as u64, last_packet_number);
+                .on_sent(
+                    now,
+                    buf.len() as u64,
+                    last_packet_number,
+                    (self.path.in_flight.bytes > in_flight).then_some(in_flight),
+                );
 
             self.config.qlog_sink.emit_recovery_metrics(
                 self.pto_count,
@@ -2056,7 +2063,6 @@ impl Connection {
             _ => return,
         };
         let interval = if self.endpoint_config.quic_go_compat {
-            // quic-go: min(config, idle/2), но не раньше 3/2 PTO.
             let period = self.idle_timeout.map_or(interval, |idle| interval.min(idle / 2));
             period.max(self.pto(SpaceId::Data).mul_f64(1.5))
         } else { interval };
@@ -2238,7 +2244,12 @@ impl Connection {
             }
             self.spaces[space].crypto_offset += outgoing.len() as u64;
             trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), space);
-            if space == SpaceId::Initial && offset == 0 && self.side.is_client() && self.endpoint_config.quic_go_compat {
+            if space == SpaceId::Initial && offset == 0 && self.side.is_client() && self.endpoint_config.chrome_parrot {
+                let available = self.chrome_initial_room();
+                let frames = chrome_split_client_hello(outgoing, available, &mut self.rng);
+                self.chrome_head_tail = if frames.len() == 3 { 2 } else { 0 };
+                self.spaces[space].pending.crypto.extend(frames);
+            } else if space == SpaceId::Initial && offset == 0 && self.side.is_client() && self.endpoint_config.quic_go_compat {
                 self.spaces[space].pending.crypto.extend(scramble_client_hello(outgoing));
             } else {
                 self.spaces[space].pending.crypto.push_back(frame::Crypto {
@@ -2249,6 +2260,17 @@ impl Connection {
         }
     }
 
+    fn chrome_initial_room(&self) -> u64 {
+        let token = match &self.side {
+            ConnectionSide::Client { token, .. } => token.len(),
+            _ => 0,
+        };
+        let header = 1 + 4 + 1 + self.rem_handshake_cid.len() + 1 + self.handshake_cid.len()
+            + VarInt::from_u64(token as u64).map_or(8, |v| v.size()) + token + 2 + 2;
+        let tag = self.spaces[SpaceId::Initial].crypto.as_ref().map_or(16, |c| c.packet.local.tag_len());
+        (usize::from(self.path.current_mtu())).saturating_sub(header + tag) as u64
+    }
+
     /// Switch to stronger cryptography during handshake
     fn upgrade_crypto(&mut self, space: SpaceId, crypto: Keys) {
         debug_assert!(
@@ -2256,6 +2278,7 @@ impl Connection {
             "already reached packet space {space:?}"
         );
         trace!("{:?} keys ready", space);
+        self.chrome_last_padding = 0;
         if space == SpaceId::Data {
             // Precompute the first key update
             self.next_crypto = Some(
@@ -2572,7 +2595,7 @@ impl Connection {
                 self.rem_handshake_cid = rem_cid;
 
                 let space = &mut self.spaces[SpaceId::Initial];
-                if let Some(info) = space.take(0) {
+                if let Some(info) = space.take(u64::from(self.endpoint_config.chrome_parrot)) {
                     self.on_packet_acked(now, info);
                 };
 
@@ -2583,7 +2606,12 @@ impl Connection {
                     crypto_offset: client_hello.len() as u64,
                     ..PacketSpace::new(now)
                 };
-                if self.endpoint_config.quic_go_compat {
+                if self.endpoint_config.chrome_parrot {
+                    let available = self.chrome_initial_room();
+                    let frames = chrome_split_client_hello(client_hello, available, &mut self.rng);
+                    self.chrome_head_tail = if frames.len() == 3 { 2 } else { 0 };
+                    self.spaces[SpaceId::Initial].pending.crypto.extend(frames);
+                } else if self.endpoint_config.quic_go_compat {
                     self.spaces[SpaceId::Initial].pending.crypto.extend(scramble_client_hello(client_hello));
                 } else {
                     self.spaces[SpaceId::Initial]
@@ -3221,8 +3249,6 @@ impl Connection {
             .push_back(EndpointEventInner::NeedIdentifiers(now, n));
     }
 
-    /// Зашифровать отложенный Initial (см. `go_initial` в `poll_transmit`): пакеты за ним уже
-    /// готовы, Initial добирает датаграмму до `target` своим паддингом.
     fn finish_go_initial(
         &mut self,
         now: Instant,
@@ -3278,6 +3304,11 @@ impl Connection {
             self.stats.frame_tx.immediate_ack += 1;
         }
 
+        let chrome_ack_alone = space_id == SpaceId::Handshake
+            && self.endpoint_config.chrome_parrot
+            && self.side.is_client()
+            && space.pending_acks.can_send()
+            && !space.pending.crypto.is_empty();
         // ACK
         if space.pending_acks.can_send() {
             Self::try_populate_acks(
@@ -3349,7 +3380,7 @@ impl Connection {
         }
 
         // CRYPTO
-        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
+        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt && !chrome_ack_alone {
             let mut frame = match space.pending.crypto.pop_front() {
                 Some(x) => x,
                 None => break,
@@ -3387,6 +3418,12 @@ impl Connection {
             if !frame.data.is_empty() {
                 frame.offset += len as u64;
                 space.pending.crypto.push_front(frame);
+            }
+            if space_id == SpaceId::Initial && self.chrome_head_tail > 0 {
+                self.chrome_head_tail -= 1;
+                if self.chrome_head_tail == 0 {
+                    break;
+                }
             }
         }
 
@@ -4200,9 +4237,46 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 }
 
 
-/// ClientHello по CRYPTO-кадрам, как у quic-go (initialCryptoStream): вторая половина имени
-/// сервера (SNI) и 16 байт от типа расширения ECH придерживаются и уходят последними. Без SNI
-/// и ECH — одним куском. Остальное идёт по порядку, по пакетам режет обычная упаковка.
+fn chrome_crypto_header_len(offset: u64, len: u64) -> u64 {
+    let size = |v: u64| VarInt::from_u64(v).map_or(8, |v| v.size() as u64);
+    1 + size(offset) + size(len)
+}
+
+fn chrome_split_client_hello(data: Bytes, available: u64, rng: &mut StdRng) -> Vec<frame::Crypto> {
+    let pending = data.len() as u64;
+    let whole = || vec![frame::Crypto { offset: 0, data: data.clone() }];
+    if pending == 0 || available == 0 {
+        return whole();
+    }
+    let min_frame = chrome_crypto_header_len(pending - 1, pending);
+    if available < 2 * min_frame {
+        return whole();
+    }
+    let max_first = available - 2 * min_frame;
+    let max_other = available - min_frame;
+    if pending <= max_first {
+        return whole();
+    }
+    let occupied = max_other - max_first;
+    let packets = (pending + occupied).div_ceil(max_other);
+    let data_other = (pending + occupied).div_ceil(packets);
+    if data_other < occupied {
+        return whole();
+    }
+    let data_first = data_other - occupied;
+    let first = 55 + rng.random_range(0..32u64);
+    if pending <= first || data_first <= first {
+        return whole();
+    }
+    let last = data_first - first;
+    let (first, last, end) = (first as usize, last as usize, data.len());
+    vec![
+        frame::Crypto { offset: 0, data: data.slice(..first) },
+        frame::Crypto { offset: (end - last) as u64, data: data.slice(end - last..) },
+        frame::Crypto { offset: first as u64, data: data.slice(first..end - last) },
+    ]
+}
+
 fn scramble_client_hello(data: Bytes) -> Vec<frame::Crypto> {
     let whole = || vec![frame::Crypto { offset: 0, data: data.clone() }];
     let Some((sni, ech)) = find_sni_and_ech(&data) else { return whole() };
@@ -4235,17 +4309,15 @@ fn scramble_client_hello(data: Bytes) -> Vec<frame::Crypto> {
     out
 }
 
-/// quic-go findSNIAndECH: (позиция и длина host_name в SNI, позиция расширения ECH) внутри
-/// сообщения ClientHello. Не ClientHello или обрезан — None.
 fn find_sni_and_ech(d: &[u8]) -> Option<(Option<(usize, usize)>, Option<usize>)> {
     let u16at = |i: usize| -> Option<usize> { Some(u16::from_be_bytes(d.get(i..i + 2)?.try_into().ok()?) as usize) };
     if *d.first()? != 1 || d.len() < 4 || 4 + (u32::from_be_bytes([0, d[1], d[2], d[3]]) as usize) != d.len() {
         return None;
     }
     let mut p = 4 + 2 + 32;
-    p += 1 + *d.get(p)? as usize; // session id
-    p += 2 + u16at(p)?; // cipher suites
-    p += 1 + *d.get(p)? as usize; // compression
+    p += 1 + *d.get(p)? as usize;
+    p += 2 + u16at(p)?;
+    p += 1 + *d.get(p)? as usize;
     let ext_len = u16at(p)?;
     let start = p + 2;
     if start + ext_len > d.len() {

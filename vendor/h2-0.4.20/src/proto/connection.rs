@@ -232,7 +232,6 @@ where
         let _e = span.enter();
         // The order of these calls don't really matter too much
         ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
-        // grpc-go: WINDOW_UPDATE соединения перед BDP-пингом и перед SETTINGS с новым окном
         ready!(self
             .inner
             .streams

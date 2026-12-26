@@ -53,26 +53,12 @@ impl Engine {
             .map(|o| o.tag.clone())
             .unwrap_or_else(|| "block".into());
         let proxy_tag = profile.main_outbound().map(|o| o.tag.clone()).unwrap_or_else(|| "proxy".into());
+        let balancer_tags = || profile.balancers().iter().filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned));
         let targets = rv_rules::mihomo::Targets {
             direct: direct_tag.clone(),
             reject: block_tag.clone(),
             proxy: proxy_tag.clone(),
-            known: profile
-                .outbounds
-                .iter()
-                .map(|o| o.tag.clone())
-                .chain(
-                    profile
-                        .routing
-                        .as_ref()
-                        .and_then(|r| r.get("balancers"))
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned)),
-                )
-                .filter(|t| t.starts_with("rynet-app"))
-                .collect(),
+            known: profile.outbounds.iter().map(|o| o.tag.clone()).chain(balancer_tags()).filter(|t| t.starts_with("rynet-app")).collect(),
         };
         let own = opts.user_rules.as_str();
         let mut user = rv_rules::mihomo::translate(own, &targets);
@@ -162,15 +148,7 @@ impl Engine {
         let plugin_rules: Vec<Value> = if opts.routing == RoutingMode::Direct {
             Vec::new()
         } else {
-            let groups: std::collections::HashSet<String> = profile
-                .routing
-                .as_ref()
-                .and_then(|r| r.get("balancers"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned))
-                .collect();
+            let groups: std::collections::HashSet<String> = balancer_tags().collect();
             profile
                 .outbounds
                 .iter()
@@ -198,10 +176,17 @@ impl Engine {
         let router = Router::new(&routing, geo).map_err(|e| Error::Config(e.to_string()))?;
         warnings.extend(router.warnings().iter().cloned());
 
+        #[cfg(feature = "plugins")]
+        let _building = crate::plugin::live::engine();
         let mut outs = HashMap::new();
         let mut default = None;
         let mut default_tag = "-";
         let mut broken: Vec<String> = Vec::new();
+        let has_ech = |o: &&rv_config::Outbound| matches!(&o.stream.security, rv_config::Security::Tls(t) if !t.ech.is_empty());
+        let ech: Vec<&str> = profile.outbounds.iter().filter(has_ech).map(|o| o.tag.as_str()).collect();
+        if !ech.is_empty() {
+            warnings.push(format!("ECH is not supported, the server name is sent in the clear: {}", ech.join(", ")));
+        }
         for ob in &profile.outbounds {
             let out = match &ob.kind {
                 k if k.is_proxy() => match Proxy::build(profile, &ob.tag, protect.clone()) {
@@ -258,7 +243,11 @@ impl Engine {
             for b in bs {
                 let tag = b.get("tag").and_then(Value::as_str).unwrap_or_default();
                 if let Some(f) = b.get("fallbackTag").and_then(Value::as_str).filter(|f| !f.is_empty()) {
-                    fallbacks.insert(tag.to_string(), f.to_string());
+                    if profile.outbounds.iter().any(|o| o.tag == f) || balancer_tags().any(|t| t == f) {
+                        fallbacks.insert(tag.to_string(), f.to_string());
+                    } else {
+                        tracing::warn!("balancer {tag}: fallback {f} is not in the config, its own servers are used");
+                    }
                 }
                 let selectors: Vec<&str> =
                     b.get("selector").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -330,13 +319,13 @@ impl Engine {
         }
         if opts.routing == RoutingMode::Smart && !dns.iter().any(|s| s.domains.is_some()) {
             let rule = serde_json::json!({ "rules": [
-                { "type": "field", "domain": SMART_RU_DOMAINS, "outboundTag": "dns" }
+                { "type": "field", "domain": SMART_DIRECT_DOMAINS, "outboundTag": "dns" }
             ] });
             if let (Ok(addr), Ok(domains)) = (SMART_RU_DNS.parse(), Router::new(&rule, geo)) {
                 dns.insert(
                     0,
                     DnsServer {
-                        definition: serde_json::json!({"address":SMART_RU_DNS,"domains":SMART_RU_DOMAINS,"skipFallback":true}),
+                        definition: serde_json::json!({"address":SMART_RU_DNS,"domains":SMART_DIRECT_DOMAINS,"skipFallback":true}),
                         outbound: None,
                         up: Upstream::Udp(addr),
                         local: false,
@@ -382,6 +371,7 @@ impl Engine {
             })
             .collect();
         let dns_flag = |k: &str| profile.dns.as_ref().and_then(|d| d.get(k)).and_then(Value::as_bool).unwrap_or(false);
+        let warnings = join_missing(warnings);
         let routing_view = if inspect {
             serde_json::json!({
                 "version":1,
@@ -403,7 +393,7 @@ impl Engine {
             Value::Null
         };
         let owner_routes = router.uses_process();
-        let owner = if owner_routes || opts.log_apps { opts.owner.clone() } else { None };
+        let owner = opts.owner.clone();
         let own_name = owner.as_ref().and_then(|_| std::env::current_exe().ok()?.file_name()?.to_str().map(str::to_string));
         Ok(Engine {
             router,
@@ -419,6 +409,7 @@ impl Engine {
             network_epoch: std::cell::Cell::new(0),
             cancel_setup: tokio::sync::Notify::new(),
             probe_every: probe_every(profile.observatory.as_ref()),
+            burst_window: burst_window(profile.observatory.as_ref()),
             background: opts.background,
             balancer_used: std::cell::Cell::new(false),
             balancer_wake: Rc::new(tokio::sync::Notify::new()),
@@ -480,8 +471,10 @@ impl Engine {
             direct_dial,
             owner,
             owner_routes,
+            log_apps: opts.log_apps,
             udp_owners: RefCell::new(HashMap::new()),
             udp_owners_sweep: std::cell::Cell::new(UDP_SWEEP_MIN),
+            forwarded: RefCell::new(Default::default()),
             udp_routes: RefCell::new(HashMap::new()),
             conn_idle: profile.conn_idle.map_or(crate::pipe::CONN_IDLE, Duration::from_secs),
             smart_fallback,
@@ -500,10 +493,50 @@ impl Engine {
             fail_streak: std::cell::Cell::new(0),
             fail_since: std::cell::Cell::new(None),
             fail_signaled: std::cell::Cell::new(0),
+            recovering: std::cell::Cell::new(None),
             warnings,
             routing_summary,
             routing_view,
             direct_nets,
         })
+    }
+}
+
+fn join_missing(warnings: Vec<String>) -> Vec<String> {
+    let (mut out, mut names) = (Vec::new(), Vec::<String>::new());
+    for w in warnings {
+        match w.strip_prefix("missing ").and_then(|m| m.strip_suffix("; value skipped")?.split_once(" data for ")) {
+            Some((_, name)) if names.iter().any(|n| n == name) => {}
+            Some((_, name)) => names.push(name.to_string()),
+            None => out.push(w),
+        }
+    }
+    if !names.is_empty() {
+        out.push(format!("missing geo data for {}; values skipped", names.join(", ")));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ech_in_a_config_is_not_dropped_silently() {
+        let link = "trojan://pw@a.example:443?sni=a.example&ech=AAAA#A";
+        let p = rv_config::parse_subscription(link).unwrap().remove(0);
+        let e = super::Engine::new(&p, &Default::default(), None, &Default::default()).unwrap();
+        assert!(e.warnings.iter().any(|w| w.starts_with("ECH is not supported")), "{:?}", e.warnings);
+        assert!(crate::link::share_link(p.main_outbound().unwrap(), "A").unwrap().contains("ech=AAAA"));
+    }
+
+    #[test]
+    fn missing_geo_data_is_one_line() {
+        let w = |s: &str| s.to_string();
+        let all = vec![
+            w("missing GeoSite data for ads; value skipped"),
+            w("rule 1: other"),
+            w("missing GeoIP data for ru; value skipped"),
+            w("missing GeoSite data for ads; value skipped"),
+        ];
+        assert_eq!(super::join_missing(all), ["rule 1: other", "missing geo data for ads, ru; values skipped"]);
     }
 }

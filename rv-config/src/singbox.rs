@@ -239,6 +239,22 @@ fn alpn(tls: &Value) -> Option<Value> {
     }
 }
 
+fn seconds(duration: &str) -> Option<u64> {
+    let (mut rest, mut total) = (duration, 0u64);
+    while !rest.is_empty() {
+        let at = rest.find(|c: char| !c.is_ascii_digit())?;
+        let unit = match rest.as_bytes()[at] {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3600,
+            _ => return None,
+        };
+        total = total.checked_add(rest[..at].parse::<u64>().ok()?.checked_mul(unit)?)?;
+        rest = &rest[at + 1..];
+    }
+    Some(total)
+}
+
 fn hysteria2(o: &Value, tag: &str) -> Value {
     let tls = o.get("tls").unwrap_or(&Value::Null);
     let mut ts = json!({
@@ -270,9 +286,8 @@ fn hysteria2(o: &Value, tag: &str) -> Value {
         .collect();
     if !ports.is_empty() {
         let mut h = json!({ "ports": ports.join(",") });
-        let interval = s(o, "hop_interval").trim_end_matches('s');
-        if !interval.is_empty() {
-            h["interval"] = json!(interval);
+        if let Some(interval) = seconds(s(o, "hop_interval")).filter(|&i| i > 0) {
+            h["interval"] = json!(interval.to_string());
         }
         quic.insert("udpHop".into(), h);
     }
@@ -366,6 +381,20 @@ pub(crate) fn plugin_stream(plugin: &str, opts: &[(&str, &str)]) -> Value {
     json!({ "network": plugin, format!("{plugin}Settings"): settings })
 }
 
+pub(crate) fn v2ray_plugin(opts: &[(&str, &str)], server: &str) -> Option<Value> {
+    let opt = |k: &str| opts.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+    if opt("mode").is_some_and(|m| m != "websocket") {
+        return None;
+    }
+    let host = opt("host").filter(|h| !h.is_empty()).unwrap_or(server);
+    let mut st = json!({ "network": "ws", "wsSettings": { "path": opt("path").unwrap_or("/"), "host": host } });
+    if opt("tls").is_some() {
+        st["security"] = json!("tls");
+        st["tlsSettings"] = json!({ "serverName": host });
+    }
+    Some(st)
+}
+
 fn shadowsocks(o: &Value, tag: &str) -> Value {
     let mut ob = json!({
         "tag": tag,
@@ -377,18 +406,8 @@ fn shadowsocks(o: &Value, tag: &str) -> Value {
         return ob;
     }
     let opts: Vec<(&str, &str)> = s(o, "plugin_opts").split(';').map(str::trim).map(|p| p.split_once('=').unwrap_or((p, ""))).collect();
-    let opt = |k: &str| opts.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
-    if plugin == "v2ray-plugin" && opt("mode").is_none_or(|m| m == "websocket") {
-        let host = opt("host").filter(|h| !h.is_empty()).unwrap_or(s(o, "server"));
-        let mut st = json!({ "network": "ws", "wsSettings": { "path": opt("path").unwrap_or("/"), "host": host } });
-        if opt("tls").is_some() {
-            st["security"] = json!("tls");
-            st["tlsSettings"] = json!({ "serverName": host });
-        }
-        ob["streamSettings"] = st;
-    } else {
-        ob["streamSettings"] = plugin_stream(plugin, &opts);
-    }
+    let ws = if plugin == "v2ray-plugin" { v2ray_plugin(&opts, s(o, "server")) } else { None };
+    ob["streamSettings"] = ws.unwrap_or_else(|| plugin_stream(plugin, &opts));
     ob
 }
 
@@ -454,6 +473,15 @@ mod tests {
         assert_eq!(hy["finalmask"]["quicParams"]["brutalUp"], "50 mbps");
 
         assert_eq!(ps[4]["outbounds"][0]["protocol"], "tuic");
+    }
+
+    #[test]
+    fn hop_interval_is_a_go_duration() {
+        assert_eq!(["30s", "1m", "1m30s", ""].map(seconds), [Some(30), Some(60), Some(90), Some(0)]);
+        assert_eq!(["500ms", "s", "30", "é"].map(seconds), [None; 4]);
+        let c = CONFIG.replace("\"hop_interval\": \"30s\"", "\"hop_interval\": \"1m\"");
+        let ps = crate::parse_subscription(&c).unwrap();
+        assert!(matches!(ps[3].outbounds[0].kind, crate::OutboundKind::Hysteria2(_)), "{:?}", ps[3].outbounds[0].kind);
     }
 
     #[test]

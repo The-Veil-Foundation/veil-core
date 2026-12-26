@@ -12,10 +12,7 @@ pub fn set_key(hex: &str) -> Result<(), String> {
     if hex.len() != 64 {
         return Err("plugin key: need 32 bytes in hex".into());
     }
-    let mut raw = [0u8; 32];
-    for (i, b) in raw.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| "plugin key: not hex".to_string())?;
-    }
+    let raw = rv_config::unhex32(hex).ok_or("plugin key: not hex")?;
     let key = UnboundKey::new(&CHACHA20_POLY1305, &raw).map_err(|_| "plugin key".to_string())?;
     let _ = KEY.set(LessSafeKey::new(key));
     Ok(())

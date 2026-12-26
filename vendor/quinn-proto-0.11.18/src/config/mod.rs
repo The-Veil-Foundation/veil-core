@@ -45,6 +45,7 @@ pub struct EndpointConfig {
     pub(crate) supported_versions: Vec<u32>,
     pub(crate) grease_quic_bit: bool,
     pub(crate) quic_go_compat: bool,
+    pub(crate) chrome_parrot: bool,
     /// Minimum interval between outgoing stateless reset packets
     pub(crate) min_reset_interval: Duration,
     /// Optional seed to be used internally for random number generation
@@ -63,14 +64,20 @@ impl EndpointConfig {
             supported_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
             grease_quic_bit: true,
             quic_go_compat: false,
+            chrome_parrot: false,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
         }
     }
 
-    /// Match quic-go transport parameter order and advertised ACK capabilities.
     pub fn quic_go_compat(&mut self, enabled: bool) -> &mut Self {
         self.quic_go_compat = enabled;
+        self
+    }
+
+    #[allow(missing_docs)]
+    pub fn chrome_parrot(&mut self, enabled: bool) -> &mut Self {
+        self.chrome_parrot = enabled;
         self
     }
 

@@ -210,8 +210,6 @@ impl ReceivedPing {
 
 impl UserPings {
     pub(crate) fn send_ping(&self, payload: PingPayload) -> Result<(), Option<proto::Error>> {
-        // Publish state while holding the payload lock: the connection may observe
-        // PENDING immediately on a different runtime thread.
         let mut current_payload = self.0.payload.lock().unwrap();
         let prev = self
             .0

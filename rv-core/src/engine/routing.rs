@@ -108,10 +108,23 @@ impl Engine {
 
     pub(super) fn process_when(&self, quiet: bool, tcp: bool, src: Option<SocketAddr>, dst: SocketAddr) -> Option<String> {
         let (owner, src) = (self.owner.as_ref()?, src?);
-        if quiet && !self.owner_routes {
+        if !self.owner_routes && (quiet || !self.log_apps && !crate::traffic::watched()) {
             return None;
         }
-        owner(tcp, src, dst)
+        let found = owner(tcp, src, dst);
+        let forwarded = self.forwarded.borrow_mut().remove(&(tcp, src));
+        found.filter(|app| !forwarded || app != OUTSIDE_APP)
+    }
+
+    pub fn forwarded(&self, tcp: bool, src: SocketAddr) {
+        if self.owner.is_none() {
+            return;
+        }
+        let mut seen = self.forwarded.borrow_mut();
+        if seen.len() >= FORWARDED_MAX {
+            seen.clear();
+        }
+        seen.insert((tcp, src));
     }
 
     pub(super) async fn route_async(&self, ctx: &RouteCtx<'_>) -> (Out, Trace) {

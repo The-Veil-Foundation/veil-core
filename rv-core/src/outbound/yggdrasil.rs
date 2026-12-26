@@ -963,12 +963,12 @@ async fn dial_peer_stream(
                 max_idle_timeout: 60,
                 ..QuicParams::default()
             };
-            let endpoint = crate::quic::socket_endpoint(server, &qparams, None, protect, 4)
+            let endpoint = crate::quic::socket_endpoint(server, &qparams, &[], protect, 4, false)
                 .map_err(|e| e.to_string())?;
             let sni = peer.sni.as_deref().unwrap_or(&peer.host);
-            let crypto = crate::quic::crypto(sni, true, &rv_tls::Pins::default(), &[])
+            let crypto = crate::quic::crypto(sni, true, &rv_tls::Pins::default(), &[], false)
                 .map_err(|e| e.to_string())?;
-            let client_cfg = crate::quic::client_config(crypto, &qparams, 0, false, Arc::new(AtomicU64::new(0)))
+            let client_cfg = crate::quic::client_config(crypto, &qparams, 0, false, Arc::new(AtomicU64::new(0)), false)
                 .map_err(|e| e.to_string())?;
             let conn = endpoint
                 .connect_with(client_cfg, server, sni)

@@ -112,103 +112,61 @@ impl ActiveKeyExchange for P521Exchange {
     }
 }
 
-#[derive(Debug)]
-struct P256Hybrid;
-static P256_HYBRID: P256Hybrid = P256Hybrid;
-struct P256Exchange {
-    ec: Box<dyn ActiveKeyExchange>,
-    kem: DecapsulationKey768,
-    public: Vec<u8>,
-}
-impl SupportedKxGroup for P256Hybrid {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let ec = rustls::crypto::ring::kx_group::SECP256R1.start()?;
-        let mut seed = [0; 64];
-        SystemRandom::new().fill(&mut seed).map_err(|_| Error::FailedToGetRandomBytes)?;
-        let kem = DecapsulationKey768::from_seed(seed.into());
-        let mut public = ec.pub_key().to_vec();
-        public.extend_from_slice(&kem.encapsulation_key().to_bytes());
-        Ok(Box::new(P256Exchange { ec, kem, public }))
-    }
-    fn name(&self) -> NamedGroup {
-        NamedGroup::from(0x11eb)
-    }
-    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
-        None
-    }
-    fn usable_for_version(&self, v: ProtocolVersion) -> bool {
-        v == ProtocolVersion::TLSv1_3
-    }
-}
-impl ActiveKeyExchange for P256Exchange {
-    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
-        if peer.len() != 65 + 1088 {
-            return Err(Error::General("P256+MLKEM768 share length".into()));
+macro_rules! curve_hybrid {
+    ($hybrid:ident, $group:ident, $exchange:ident, $name:literal, $id:literal, $curve:ident, $point:literal, $kem:ident, $key:ident, $ct:literal) => {
+        #[derive(Debug)]
+        struct $group;
+        static $hybrid: $group = $group;
+        struct $exchange {
+            ec: Box<dyn ActiveKeyExchange>,
+            kem: ml_kem::$key,
+            public: Vec<u8>,
         }
-        let mut secret = self.ec.complete(&peer[..65])?.secret_bytes().to_vec();
-        let ct = ml_kem::ml_kem_768::Ciphertext::try_from(&peer[65..]).map_err(|_| Error::General("MLKEM768 ciphertext".into()))?;
-        secret.extend_from_slice(&self.kem.decapsulate(&ct));
-        Ok(SharedSecret::from(secret))
-    }
-    fn pub_key(&self) -> &[u8] {
-        &self.public
-    }
-    fn group(&self) -> NamedGroup {
-        NamedGroup::from(0x11eb)
-    }
-    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
-        None
-    }
-}
-
-#[derive(Debug)]
-struct P384Hybrid;
-static P384_HYBRID: P384Hybrid = P384Hybrid;
-struct P384Exchange {
-    ec: Box<dyn ActiveKeyExchange>,
-    kem: ml_kem::DecapsulationKey1024,
-    public: Vec<u8>,
-}
-impl SupportedKxGroup for P384Hybrid {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let ec = rustls::crypto::ring::kx_group::SECP384R1.start()?;
-        let mut seed = [0; 64];
-        SystemRandom::new().fill(&mut seed).map_err(|_| Error::FailedToGetRandomBytes)?;
-        let kem = ml_kem::DecapsulationKey1024::from_seed(seed.into());
-        let mut public = ec.pub_key().to_vec();
-        public.extend_from_slice(&kem.encapsulation_key().to_bytes());
-        Ok(Box::new(P384Exchange { ec, kem, public }))
-    }
-    fn name(&self) -> NamedGroup {
-        NamedGroup::from(0x11ed)
-    }
-    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
-        None
-    }
-    fn usable_for_version(&self, v: ProtocolVersion) -> bool {
-        v == ProtocolVersion::TLSv1_3
-    }
-}
-impl ActiveKeyExchange for P384Exchange {
-    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
-        if peer.len() != 97 + 1568 {
-            return Err(Error::General("P384+MLKEM1024 share length".into()));
+        impl SupportedKxGroup for $group {
+            fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+                let ec = rustls::crypto::ring::kx_group::$curve.start()?;
+                let mut seed = [0; 64];
+                SystemRandom::new().fill(&mut seed).map_err(|_| Error::FailedToGetRandomBytes)?;
+                let kem = ml_kem::$key::from_seed(seed.into());
+                let mut public = ec.pub_key().to_vec();
+                public.extend_from_slice(&kem.encapsulation_key().to_bytes());
+                Ok(Box::new($exchange { ec, kem, public }))
+            }
+            fn name(&self) -> NamedGroup {
+                NamedGroup::from($id)
+            }
+            fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+                None
+            }
+            fn usable_for_version(&self, v: ProtocolVersion) -> bool {
+                v == ProtocolVersion::TLSv1_3
+            }
         }
-        let mut secret = self.ec.complete(&peer[..97])?.secret_bytes().to_vec();
-        let ct = ml_kem::ml_kem_1024::Ciphertext::try_from(&peer[97..]).map_err(|_| Error::General("MLKEM1024 ciphertext".into()))?;
-        secret.extend_from_slice(&self.kem.decapsulate(&ct));
-        Ok(SharedSecret::from(secret))
-    }
-    fn pub_key(&self) -> &[u8] {
-        &self.public
-    }
-    fn group(&self) -> NamedGroup {
-        NamedGroup::from(0x11ed)
-    }
-    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
-        None
-    }
+        impl ActiveKeyExchange for $exchange {
+            fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+                if peer.len() != $point + $ct {
+                    return Err(Error::General(concat!($name, " share length").into()));
+                }
+                let mut secret = self.ec.complete(&peer[..$point])?.secret_bytes().to_vec();
+                let ct = ml_kem::$kem::Ciphertext::try_from(&peer[$point..])
+                    .map_err(|_| Error::General(concat!($name, " ciphertext").into()))?;
+                secret.extend_from_slice(&self.kem.decapsulate(&ct));
+                Ok(SharedSecret::from(secret))
+            }
+            fn pub_key(&self) -> &[u8] {
+                &self.public
+            }
+            fn group(&self) -> NamedGroup {
+                NamedGroup::from($id)
+            }
+            fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+                None
+            }
+        }
+    };
 }
+curve_hybrid!(P256_HYBRID, P256Hybrid, P256Exchange, "P256+MLKEM768", 0x11eb, SECP256R1, 65, ml_kem_768, DecapsulationKey768, 1088);
+curve_hybrid!(P384_HYBRID, P384Hybrid, P384Exchange, "P384+MLKEM1024", 0x11ed, SECP384R1, 97, ml_kem_1024, DecapsulationKey1024, 1568);
 
 struct Exchange {
     x: StaticSecret,

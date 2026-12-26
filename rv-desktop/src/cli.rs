@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::core::Cmd;
 use crate::store::Sub;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("RYNET_APP_VERSION");
 const LOCAL_ID: &str = "local";
 const LOCAL_URL: &str = "rynet:local";
 
@@ -66,7 +66,10 @@ struct Settings {
     ping_timeout: u32,
     ping_parallel: u32,
     ping_url: String,
+    #[serde(skip_serializing)]
     user_rules: String,
+    sets: Vec<Value>,
+    routing_for: BTreeMap<String, String>,
     processes: String,
     processes_mode: String,
     direct_ports: String,
@@ -101,6 +104,8 @@ impl Default for Settings {
             ping_parallel: 16,
             ping_url: String::new(),
             user_rules: String::new(),
+            sets: Vec::new(),
+            routing_for: BTreeMap::new(),
             processes: String::new(),
             processes_mode: "exclude".into(),
             direct_ports: String::new(),
@@ -111,6 +116,30 @@ impl Default for Settings {
             expiry_notifications: false,
             extra: Default::default(),
         }
+    }
+}
+
+impl Settings {
+    fn migrate(&mut self) {
+        let old = std::mem::take(&mut self.user_rules);
+        if !old.trim().is_empty() {
+            self.sets.push(json!({ "id": "oldtext", "name": t("Мои правила mihomo", "My mihomo rules"), "action": "proxy", "enabled": true, "text": old }));
+        }
+    }
+
+    fn rules(&self) -> String {
+        let on = self.sets.iter().filter(|r| r["enabled"] != false);
+        on.filter_map(|r| r["text"].as_str()).filter(|x| !x.trim().is_empty()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn set_rules(&mut self, text: String) {
+        self.sets.retain(|r| r["text"].as_str().unwrap_or_default().trim().is_empty());
+        self.user_rules = text;
+        self.migrate();
+    }
+
+    fn mode(&self, sub: &str) -> &str {
+        self.routing_for.get(sub).unwrap_or(&self.routing_mode)
     }
 }
 
@@ -152,7 +181,10 @@ fn save_body(id: &str, text: &str) -> Result<(), String> {
 
 impl State {
     fn load() -> State {
-        std::fs::read_to_string(dir().join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut st: State =
+            std::fs::read_to_string(dir().join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        st.settings.migrate();
+        st
     }
 
     fn save(&self) {
@@ -389,8 +421,8 @@ fn print_subs(st: &State, c: &Catalog, only: Option<usize>) {
 const KEYS: &[(&str, &str, &str)] = &[
     (
         "routing",
-        "маршруты: subscription — как в подписке, smart — российское напрямую, global — всё через сервер",
-        "routing: subscription — as the subscription says, smart — Russian sites direct, global — everything through the server",
+        "всё, чего нет в маршрутах: subscription — как в подписке, smart — российское напрямую, global — через VPN, direct — напрямую; для одной подписки: set routing smart <подписка>",
+        "everything your routes don't cover: subscription — as the subscription says, smart — Russian sites direct, global — via VPN, direct — directly; for one subscription: set routing smart <subscription>",
     ),
     (
         "mode",
@@ -434,8 +466,8 @@ const KEYS: &[(&str, &str, &str)] = &[
     ("ping-url", "страница для пинга через сервер; пусто — по умолчанию", "page to ping through the server; empty — default"),
     (
         "rules",
-        "свои правила (синтаксис mihomo) из файла или - (stdin); off — без правил",
-        "own rules (mihomo syntax) from a file or - (stdin); off — none",
+        "свой маршрут текстом (строки mihomo) из файла или - (stdin); off — без него",
+        "your own text route (mihomo lines) from a file or - (stdin); off — none",
     ),
     (
         "processes",
@@ -475,7 +507,10 @@ fn chain_label(st: &State) -> String {
 fn value_of(st: &State, key: &str) -> String {
     let s = &st.settings;
     match key {
-        "routing" => s.routing_mode.clone(),
+        "routing" => {
+            let own = st.subs.iter().filter_map(|x| Some(format!("{}: {}", sub_name(x), s.routing_for.get(&x.id)?)));
+            std::iter::once(s.routing_mode.clone()).chain(own).collect::<Vec<_>>().join(" · ")
+        }
         "mode" => s.conn_mode.clone(),
         "port" => s.port.to_string(),
         "kill-switch" => on_off(s.kill_switch),
@@ -492,7 +527,7 @@ fn value_of(st: &State, key: &str) -> String {
         "ping-timeout" => s.ping_timeout.to_string(),
         "ping-parallel" => s.ping_parallel.to_string(),
         "ping-url" => s.ping_url.clone(),
-        "rules" => match s.user_rules.lines().filter(|l| !l.trim().is_empty()).count() {
+        "rules" => match s.rules().lines().filter(|l| !l.trim().is_empty()).count() {
             0 => "off".into(),
             n => tr!("{} строк", "{} lines", n),
         },
@@ -596,7 +631,23 @@ fn set_cmd(st: &mut State, key: &str, value: &str) -> Result<(), String> {
     let reset = value == "default";
     let s = &mut st.settings;
     match key {
-        "routing" => s.routing_mode = if reset { d.routing_mode } else { one_of(value, &["subscription", "smart", "global", "direct"])? },
+        "routing" => {
+            let (mode, sub) = value.trim().split_once(' ').unwrap_or((value.trim(), ""));
+            let reset = mode == "default";
+            let mode = if reset { d.routing_mode } else { one_of(mode, &["subscription", "smart", "global", "direct"])? };
+            if sub.is_empty() {
+                s.routing_mode = mode;
+            } else {
+                let i = find_sub(st, sub, true).ok_or_else(|| tr!("Нет подписки «{}»", "No subscription \"{}\"", sub))?;
+                let id = st.subs[i].id.clone();
+                let own = &mut st.settings.routing_for;
+                if reset {
+                    own.remove(&id)
+                } else {
+                    own.insert(id, mode)
+                };
+            }
+        }
         "mode" => s.conn_mode = if reset { d.conn_mode } else { one_of(value, &["proxy", "tun"])? },
         "port" => s.port = if reset { d.port } else { number(value, 1, 65535)? as u16 },
         "kill-switch" => s.kill_switch = if reset { d.kill_switch } else { flag(value)? },
@@ -658,7 +709,7 @@ fn set_cmd(st: &mut State, key: &str, value: &str) -> Result<(), String> {
             }
             s.ping_url = v;
         }
-        "rules" => s.user_rules = if reset || value.eq_ignore_ascii_case("off") { String::new() } else { read_input(value)? },
+        "rules" => s.set_rules(if reset || value.eq_ignore_ascii_case("off") { String::new() } else { read_input(value)? }),
         "processes" => {
             let list = if reset || value.eq_ignore_ascii_case("off") { Vec::new() } else { rv_core::procroute::parse_list(value)? };
             s.processes = list.join(", ");
@@ -689,13 +740,13 @@ fn kill_switch_proxy() -> &'static str {
 fn options(st: &State, sub: &Sub) -> Result<Value, String> {
     let s = &st.settings;
     let mut o = json!({
-        "routingMode": s.routing_mode,
+        "routingMode": s.mode(&sub.id),
         "pingUrl": s.ping_url,
         "pingTimeout": s.ping_timeout,
         "fakeDns": s.fake_dns,
         "ipv4Only": s.ipv4_only,
         "serverDns": s.server_dns,
-        "userRules": s.user_rules,
+        "userRules": s.rules(),
         "processes": s.processes,
         "processesMode": s.processes_mode,
         "directPorts": s.direct_ports,
@@ -721,7 +772,7 @@ fn client(st: &State, chosen: &str) -> fetch::Client {
     #[cfg(windows)]
     let os = "Windows".to_string();
     fetch::Client {
-        agent: Some(if chosen == "happ" { "Happ/4.3.0".into() } else { format!("ryNet/{} ({os})", VERSION.trim()) }),
+        agent: Some(if chosen == "happ" { "Happ/4.3.0".into() } else { format!("ryNet/{} ({os})", VERSION) }),
         headers: Vec::new(),
         hwid: s.send_hwid.then(|| Some(s.hwid.clone()).filter(|h| !h.trim().is_empty()).unwrap_or_else(store::hwid)),
         happ_retry: chosen == "rynet",
@@ -874,6 +925,7 @@ fn remove_cmd(st: &mut State, arg: &str) -> Result<(), String> {
         let s = st.subs.remove(i);
         let _ = std::fs::remove_file(body_path(&s.id)?);
         st.pings.remove(&s.id);
+        st.settings.routing_for.remove(&s.id);
         st.geo_pending.retain(|g| *g != s.id);
         if st.sub.as_deref() == Some(s.id.as_str()) {
             st.sub = None;
@@ -1090,6 +1142,9 @@ fn control(listener: TcpListener, token: String, tx: mpsc::UnboundedSender<Cmd>,
                     json!({ "connected": shared.connected.load(Ordering::Relaxed), "since": shared.since.load(Ordering::Relaxed), "up": get(Slot::Up), "down": get(Slot::Down) })
                 );
             }
+            "traffic" => {
+                let _ = writeln!(s, "{}", rv_core::traffic::snapshot());
+            }
             "stop" => {
                 let _ = tx.send(Cmd::Stop);
                 std::mem::forget(s);
@@ -1138,6 +1193,7 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
             "--routing" => {
                 let v = value()?;
                 set_cmd(st, "routing", &v)?;
+                st.settings.routing_for.clear();
             }
             _ if name.starts_with("--") => return Err(tr!("Неизвестный параметр {}", "Unknown option {}", name)),
             _ => server = Some(a.to_string()),
@@ -1199,6 +1255,13 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
     let rt = runtime()?;
     let mut rx = events();
     let tx = core::spawn();
+    #[cfg(any(target_os = "linux", windows))]
+    rv_desktop::netwatch::start({
+        let tx = tx.clone();
+        Box::new(move |online| {
+            let _ = tx.send(Cmd::Network(online));
+        })
+    });
     let shared = Arc::new(Shared { connected: AtomicBool::new(false), since: AtomicU64::new(0) });
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let token = store::new_id();
@@ -1229,6 +1292,7 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
         port,
         kill_switch: use_tun && st.settings.kill_switch,
         mtu: if (1280..=9000).contains(&st.settings.mtu) { st.settings.mtu as usize } else { 9000 },
+        keep: true,
     });
     let code = rt.block_on(async {
         #[cfg(unix)]
@@ -1263,7 +1327,13 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
                                 return 1;
                             }
                         }
+                        Some("retrying") => {
+                            shared.connected.store(false, Ordering::Relaxed);
+                            let secs = ev["inMs"].as_u64().unwrap_or(0) / 1000;
+                            eprintln!("{}", tr!("{}. Следующая попытка через {} с", "{}. Next try in {} s", ev["message"].as_str().unwrap_or_default(), secs));
+                        }
                         Some("failing") => eprintln!("{}", t("Соединения через сервер не проходят", "Connections through the server are failing")),
+                        Some("recovered") => println!("{}", t("Сервер снова отвечает", "The server answers again")),
                         Some("stopped") => {
                             println!("{}", t("Отключено", "Disconnected"));
                             return 0;
@@ -1284,8 +1354,26 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
             }
         }
     });
+    #[cfg(windows)]
+    tun::close();
     let _ = std::fs::remove_file(live_path());
     Ok(code)
+}
+
+fn traffic_cmd() -> Result<(), String> {
+    let (_, out) = ask("traffic", Duration::from_secs(3)).ok_or_else(|| t("Не подключено", "Not connected").to_string())?;
+    let mut rows: Vec<Value> = serde_json::from_str(out.trim()).unwrap_or_default();
+    rows.sort_by_key(|r| r["ago"].as_u64());
+    for r in rows {
+        let to = match r["to"].as_str().unwrap_or_default() {
+            "direct" => t("напрямую", "direct"),
+            "block" => t("блок", "blocked"),
+            _ => t("через VPN", "via VPN"),
+        };
+        let line = format!("{}  {}", r["host"].as_str().unwrap_or_default(), r["app"].as_str().unwrap_or_default());
+        println!("{}  {:>8}  {}", pad(to, 9), size(r["bytes"].as_u64().unwrap_or_default()), line.trim());
+    }
+    Ok(())
 }
 
 fn status_cmd(st: &State) -> Result<(), String> {
@@ -1409,9 +1497,10 @@ ryNet {v} — клиент ryNet для терминала
   use <номер|имя>            выбрать сервер
 
 Подключение
-  connect [номер|имя] [--tun|--proxy] [--port N] [--routing subscription|smart|global]
+  connect [номер|имя] [--tun|--proxy] [--port N] [--routing subscription|smart|global|direct]
                              подключиться; работает до Ctrl+C или disconnect
   status                     состояние подключения и трафик
+  traffic                    какие сайты и приложения куда идут
   disconnect                 отключиться
 
 Настройки
@@ -1449,9 +1538,10 @@ Subscriptions and servers
   use <number|name>          select a server
 
 Connection
-  connect [number|name] [--tun|--proxy] [--port N] [--routing subscription|smart|global]
+  connect [number|name] [--tun|--proxy] [--port N] [--routing subscription|smart|global|direct]
                              connect; runs until Ctrl+C or disconnect
   status                     connection state and traffic
+  traffic                    which sites and apps go where
   disconnect                 disconnect
 
 Settings
@@ -1476,7 +1566,7 @@ Language: RYNET_LANG=ru|en. tun mode on Linux needs CAP_NET_ADMIN
 
 fn help() {
     let text = if english() { HELP_EN } else { HELP_RU };
-    print!("{}", text.replace("{v}", VERSION.trim()).replace("{dir}", &dir().display().to_string()));
+    print!("{}", text.replace("{v}", VERSION).replace("{dir}", &dir().display().to_string()));
 }
 
 #[cfg(unix)]
@@ -1718,7 +1808,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         "plugin" | "plugins" => plugin_cmd(rest)?,
         #[cfg(not(feature = "plugins"))]
         "plugin" | "plugins" => return Err(rv_core::plugin::call(cmd, &Value::Null, None).unwrap_err()),
-        "--version" | "-V" | "version" => println!("rynet-cli {}", VERSION.trim()),
+        "--version" | "-V" | "version" => println!("rynet-cli {}", VERSION),
         "add" => {
             need(1, t("add <ссылка|файл|->", "add <link|file|->"))?;
             add_cmd(&mut st, &rest[0])?;
@@ -1742,6 +1832,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
         "connect" | "up" => return connect_cmd(&mut st, rest),
         "status" => status_cmd(&st)?,
+        "traffic" => traffic_cmd()?,
         "disconnect" | "down" => disconnect_cmd()?,
         "settings" | "config" => settings_cmd(&st),
         "set" => {
@@ -1767,6 +1858,8 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    #[cfg(unix)]
+    rv_desktop::raise_open_files();
     let en = match std::env::var("RYNET_LANG").ok().as_deref() {
         Some("en") => true,
         Some("ru") => false,
@@ -1795,6 +1888,33 @@ mod settings_tests {
         assert_eq!(options(&state, &sub).unwrap()["ipv4Only"], true);
         set_cmd(&mut state, "ipv4-only", "default").unwrap();
         assert_eq!(options(&state, &sub).unwrap()["ipv4Only"], false);
+    }
+
+    #[test]
+    fn routing_and_rules_follow_the_routes_model() {
+        let old = json!({ "settings": { "routingMode": "smart", "userRules": "GEOSITE,x,DIRECT\nMATCH,PROXY" }, "subs": [{ "id": "a", "url": "https://a.example/s" }, { "id": "b", "url": "https://b.example/s" }] });
+        let mut st: State = serde_json::from_value(old).unwrap();
+        st.settings.migrate();
+        let opts = |st: &State, i: usize| {
+            let o = options(st, &st.subs[i]).unwrap();
+            (o["routingMode"].as_str().unwrap().to_string(), o["userRules"].as_str().unwrap().to_string())
+        };
+        assert_eq!(opts(&st, 0), ("smart".into(), "GEOSITE,x,DIRECT\nMATCH,PROXY".into()));
+        let saved = serde_json::to_value(&st).unwrap();
+        assert!(saved["settings"].get("userRules").is_none() && saved["settings"]["sets"][0]["id"] == "oldtext");
+        let mut st: State = serde_json::from_value(saved).unwrap();
+        st.settings.migrate();
+        assert_eq!(st.settings.sets.len(), 1);
+        set_cmd(&mut st, "routing", "direct b.example").unwrap();
+        assert_eq!((opts(&st, 0).0, opts(&st, 1).0), ("smart".into(), "direct".into()));
+        assert_eq!(value_of(&st, "routing"), "smart · b.example: direct");
+        assert!(set_cmd(&mut st, "routing", "direct nothing").is_err() && set_cmd(&mut st, "routing", "x").is_err());
+        set_cmd(&mut st, "routing", "default b.example").unwrap();
+        set_cmd(&mut st, "routing", "default").unwrap();
+        assert_eq!((value_of(&st, "routing"), st.settings.routing_for.len()), ("subscription".into(), 0));
+        st.settings.sets.push(json!({ "id": "k", "domains": ["a.com"], "enabled": true }));
+        set_cmd(&mut st, "rules", "off").unwrap();
+        assert_eq!((opts(&st, 0).1.as_str(), st.settings.sets.len(), value_of(&st, "rules").as_str()), ("", 1, "off"));
     }
 }
 

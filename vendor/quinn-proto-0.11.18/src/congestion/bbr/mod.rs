@@ -6,7 +6,7 @@ use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg32;
 
 use crate::congestion::ControllerMetrics;
-use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
+use crate::congestion::bbr::bw_estimation::{BandwidthEstimation, SentState};
 use crate::congestion::bbr::min_max::MinMax;
 use crate::connection::RttEstimator;
 use crate::{Duration, Instant};
@@ -30,6 +30,8 @@ pub struct Bbr {
     acked_bytes: u64,
     mode: Mode,
     loss_state: LossState,
+    loss_events_in_round: u64,
+    lost_in_round: u64,
     recovery_state: RecoveryState,
     recovery_window: u64,
     is_at_full_bandwidth: bool,
@@ -42,10 +44,10 @@ pub struct Bbr {
     current_cycle_offset: u8,
     init_cwnd: u64,
     min_cwnd: u64,
-    prev_in_flight_count: u64,
     exit_probe_rtt_at: Option<Instant>,
-    probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    min_rtt_at: Option<Instant>,
+    min_rtt_expired: bool,
     exiting_quiescence: bool,
     pacing_rate: u64,
     max_acked_packet_number: u64,
@@ -71,6 +73,8 @@ impl Bbr {
             acked_bytes: 0,
             mode: Mode::Startup,
             loss_state: Default::default(),
+            loss_events_in_round: 0,
+            lost_in_round: 0,
             recovery_state: RecoveryState::NotInRecovery,
             recovery_window: 0,
             is_at_full_bandwidth: false,
@@ -83,10 +87,10 @@ impl Bbr {
             current_cycle_offset: 0,
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
-            prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
-            probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
+            min_rtt_at: None,
+            min_rtt_expired: false,
             exiting_quiescence: false,
             pacing_rate: 0,
             max_acked_packet_number: 0,
@@ -126,6 +130,9 @@ impl Bbr {
     }
 
     fn update_recovery_state(&mut self, is_round_start: bool) {
+        if !self.is_at_full_bandwidth {
+            return;
+        }
         // Exit recovery when there are no losses for a round.
         if self.loss_state.has_losses() {
             self.end_recovery_at_packet_number = self.max_sent_packet_number;
@@ -156,7 +163,7 @@ impl Bbr {
         }
     }
 
-    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
+    fn update_gain_cycle_phase(&mut self, now: Instant, prior_in_flight: u64, in_flight: u64) {
         // In most cases, the cycle is advanced after an RTT passes.
         let mut should_advance_gain_cycling = self
             .last_cycle_start
@@ -169,7 +176,7 @@ impl Bbr {
         // hold that much.
         if self.pacing_gain > 1.0
             && !self.loss_state.has_losses()
-            && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
+            && prior_in_flight < self.get_target_cwnd(self.pacing_gain)
         {
             should_advance_gain_cycling = false;
         }
@@ -210,12 +217,15 @@ impl Bbr {
         }
     }
 
-    fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
-        !app_limited
-            && self
-                .probe_rtt_last_started_at
-                .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
-                .unwrap_or(true)
+    fn update_min_rtt(&mut self, now: Instant, sample: Duration) {
+        let expired = self
+            .min_rtt_at
+            .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(10));
+        self.min_rtt_expired |= expired;
+        if expired || self.min_rtt_at.is_none() || sample < self.min_rtt {
+            self.min_rtt = sample;
+            self.min_rtt_at = Some(now);
+        }
     }
 
     fn maybe_enter_or_exit_probe_rtt(
@@ -223,19 +233,18 @@ impl Bbr {
         now: Instant,
         is_round_start: bool,
         bytes_in_flight: u64,
-        app_limited: bool,
     ) {
-        let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
+        let min_rtt_expired = std::mem::take(&mut self.min_rtt_expired);
         if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
             // |bytes_in_flight| is at the target small value.
             self.exit_probe_rtt_at = None;
-            self.probe_rtt_last_started_at = Some(now);
         }
 
         if self.mode == Mode::ProbeRtt {
+            self.max_bandwidth.on_app_limited();
             match self.exit_probe_rtt_at {
                 None => {
                     // If the window has reached the appropriate size, schedule exiting
@@ -248,6 +257,7 @@ impl Bbr {
                     }
                 }
                 Some(exit_time) if is_round_start && now >= exit_time => {
+                    self.min_rtt_at = Some(now);
                     if !self.is_at_full_bandwidth {
                         self.enter_startup_mode();
                     } else {
@@ -268,16 +278,12 @@ impl Bbr {
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
-            return self.init_cwnd;
+            return ((gain as f64 * self.init_cwnd as f64) as u64).max(self.min_cwnd);
         }
         cwnd.max(self.min_cwnd)
     }
 
     fn get_probe_rtt_cwnd(&self) -> u64 {
-        const K_MODERATE_PROBE_RTT_MULTIPLIER: f32 = 0.75;
-        if PROBE_RTT_BASED_ON_BDP {
-            return self.get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER);
-        }
         self.min_cwnd
     }
 
@@ -324,7 +330,7 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
+        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
             self.cwnd += bytes_acked;
@@ -369,8 +375,8 @@ impl Bbr {
     }
 
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
-    fn check_if_full_bw_reached(&mut self, app_limited: bool) {
-        if app_limited {
+    fn check_if_full_bw_reached(&mut self, last: SentState) {
+        if last.app_limited {
             return;
         }
         let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
@@ -384,7 +390,8 @@ impl Bbr {
 
         self.round_wo_bw_gain += 1;
         if self.round_wo_bw_gain >= self.config.startup_rtts
-            || (self.recovery_state.in_recovery())
+            || (self.loss_events_in_round >= K_STARTUP_FULL_LOSS_COUNT
+                && self.lost_in_round as f64 > last.in_flight as f64 * K_LOSS_THRESHOLD)
         {
             self.is_at_full_bandwidth = true;
         }
@@ -392,9 +399,12 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64, in_flight: Option<u64>) {
         self.max_sent_packet_number = last_packet_number;
-        self.max_bandwidth.on_sent(now, bytes);
+        if let Some(in_flight) = in_flight {
+            self.exiting_quiescence |= in_flight == 0;
+            self.max_bandwidth.on_sent(now, bytes, last_packet_number, in_flight);
+        }
     }
 
     fn on_ack(
@@ -402,32 +412,33 @@ impl Controller for Bbr {
         now: Instant,
         sent: Instant,
         bytes: u64,
-        app_limited: bool,
-        rtt: &RttEstimator,
+        _app_limited: bool,
+        _rtt: &RttEstimator,
     ) {
-        self.max_bandwidth
-            .on_ack(now, sent, bytes, self.round_count, app_limited);
+        self.max_bandwidth.on_ack(now, sent, bytes);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
-        }
+        self.update_min_rtt(now, now.saturating_duration_since(sent));
     }
 
     fn on_end_acks(
         &mut self,
         now: Instant,
         in_flight: u64,
-        app_limited: bool,
+        _app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
+        let prior_in_flight = in_flight + bytes_acked + self.loss_state.lost_bytes;
+        if prior_in_flight < self.get_target_cwnd(1.0) {
+            self.max_bandwidth.on_app_limited();
+        }
+        let last = self.max_bandwidth.end_acks(self.round_count);
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
             bytes_acked,
             now,
             self.round_count,
             self.max_bandwidth.get_estimate(),
         );
-        self.max_bandwidth.end_acks(self.round_count, app_limited);
         if let Some(largest_acked_packet) = largest_packet_num_acked {
             self.max_acked_packet_number = largest_acked_packet;
         }
@@ -444,25 +455,33 @@ impl Controller for Bbr {
 
         self.update_recovery_state(is_round_start);
 
-        if self.mode == Mode::ProbeBw {
-            self.update_gain_cycle_phase(now, in_flight);
+        if self.loss_state.has_losses() {
+            self.loss_events_in_round += 1;
+            self.lost_in_round += self.loss_state.lost_bytes;
         }
 
-        if is_round_start && !self.is_at_full_bandwidth {
-            self.check_if_full_bw_reached(app_limited);
+        if self.mode == Mode::ProbeBw {
+            self.update_gain_cycle_phase(now, prior_in_flight, in_flight);
+        }
+
+        if let Some(last) = last.filter(|_| is_round_start && !self.is_at_full_bandwidth) {
+            self.check_if_full_bw_reached(last);
         }
 
         self.maybe_exit_startup_or_drain(now, in_flight);
 
-        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight);
 
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
         self.calculate_cwnd(bytes_acked, excess_acked);
         self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
 
-        self.prev_in_flight_count = in_flight;
         self.loss_state.reset();
+        if is_round_start {
+            self.loss_events_in_round = 0;
+            self.lost_in_round = 0;
+        }
     }
 
     fn on_congestion_event(
@@ -485,7 +504,7 @@ impl Controller for Bbr {
     fn window(&self) -> u64 {
         if self.mode == Mode::ProbeRtt {
             return self.get_probe_rtt_cwnd();
-        } else if self.recovery_state.in_recovery() && self.mode != Mode::Startup {
+        } else if self.recovery_state.in_recovery() {
             return self.cwnd.min(self.recovery_window);
         }
         self.cwnd
@@ -529,7 +548,6 @@ pub struct BbrConfig {
 }
 
 impl BbrConfig {
-    /// Apply the quic-go/Xray BBR profile's startup and probe gains.
     pub fn go_profile(&mut self, name: &str) -> Result<&mut Self, &'static str> {
         let (high, startup_cwnd, cwnd, rtts, drain, ack) = match name {
             "" | "standard" => (2.885, 2.0, 2.0, 3, false, false),
@@ -675,10 +693,119 @@ const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
 const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
+const K_STARTUP_FULL_LOSS_COUNT: u64 = 8;
+const K_LOSS_THRESHOLD: f64 = 0.02;
 const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 
 // Do not allow initial congestion window to be greater than 200 packets.
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
-const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    const MTU: u64 = 1200;
+    const RTT: Duration = Duration::from_millis(40);
+
+    struct Link {
+        bbr: Bbr,
+        now: Instant,
+        tokens: f64,
+        packet: u64,
+        in_flight: u64,
+        path: VecDeque<(Instant, u64, Instant)>,
+        free_at: Instant,
+        rtt: RttEstimator,
+    }
+
+    impl Link {
+        fn new() -> Self {
+            let now = Instant::now();
+            let mut config = BbrConfig::default();
+            config.go_profile("").unwrap().initial_window(32 * MTU);
+            Self {
+                bbr: Bbr::new(Arc::new(config), MTU as u16),
+                now,
+                tokens: 0.0,
+                packet: 0,
+                in_flight: 0,
+                path: VecDeque::new(),
+                free_at: now,
+                rtt: RttEstimator::new(RTT),
+            }
+        }
+
+        fn run(&mut self, rate: u64, time: Duration, mut left: u64, ack_every: Duration) -> u64 {
+            let (end, mut acked) = (self.now + time, 0);
+            let mut ack_at = self.now;
+            while self.now < end {
+                self.now += Duration::from_millis(1);
+                let pace = self.bbr.pacing_rate().unwrap_or(32 * MTU * 25) as f64;
+                self.tokens = (self.tokens + pace / 1000.0).min((pace / 500.0).max(10.0 * MTU as f64));
+                while left > 0 && self.tokens >= MTU as f64 && self.in_flight + MTU <= self.bbr.window() {
+                    self.packet += 1;
+                    self.bbr.on_sent(self.now, MTU, self.packet, Some(self.in_flight));
+                    self.free_at = self.free_at.max(self.now) + Duration::from_secs_f64(MTU as f64 / rate as f64);
+                    self.path.push_back((self.free_at + RTT, self.packet, self.now));
+                    self.in_flight += MTU;
+                    self.tokens -= MTU as f64;
+                    left -= MTU.min(left);
+                }
+                if self.now < ack_at {
+                    continue;
+                }
+                ack_at = self.now + ack_every;
+                let mut largest = None;
+                while self.path.front().is_some_and(|p| p.0 <= self.now) {
+                    let (_, packet, sent) = self.path.pop_front().unwrap();
+                    self.in_flight -= MTU;
+                    acked += MTU;
+                    largest = Some(packet);
+                    self.bbr.on_ack(self.now, sent, MTU, false, &self.rtt);
+                }
+                if largest.is_some() {
+                    self.bbr.on_end_acks(self.now, self.in_flight, false, largest);
+                }
+            }
+            acked
+        }
+    }
+
+    #[test]
+    fn upload_after_small_requests_fills_the_link() {
+        for ack_every in [1, 6, 25].map(Duration::from_millis) {
+            let mut link = Link::new();
+            for _ in 0..5 {
+                link.run(2_500_000, Duration::from_millis(100), 2 * MTU, ack_every);
+            }
+            let acked = link.run(2_500_000, Duration::from_secs(4), u64::MAX, ack_every);
+            assert!(acked > 8_500_000, "acks every {ack_every:?}: {acked} bytes in 4 s, {}", link.bbr.max_bandwidth);
+            assert!(link.bbr.max_bandwidth.get_estimate() < 3_200_000, "{}", link.bbr.max_bandwidth);
+        }
+    }
+
+    #[test]
+    fn estimate_follows_the_link_down_and_up() {
+        let mut link = Link::new();
+        let tick = Duration::from_millis(6);
+        link.run(5_000_000, Duration::from_secs(3), u64::MAX, tick);
+        assert!(link.bbr.max_bandwidth.get_estimate() > 4_500_000, "{}", link.bbr.max_bandwidth);
+        link.run(1_000_000, Duration::from_secs(6), u64::MAX, tick);
+        assert!(link.bbr.max_bandwidth.get_estimate() < 1_400_000, "{}", link.bbr.max_bandwidth);
+        link.run(5_000_000, Duration::from_secs(8), u64::MAX, tick);
+        assert!(link.bbr.max_bandwidth.get_estimate() > 4_000_000, "{}", link.bbr.max_bandwidth);
+    }
+
+    #[test]
+    fn a_new_upload_after_a_break_does_not_start_with_a_round_trip_probe() {
+        let mut link = Link::new();
+        let tick = Duration::from_millis(6);
+        link.run(2_500_000, Duration::from_secs(3), u64::MAX, tick);
+        link.run(2_500_000, Duration::from_secs(15), 0, tick);
+        link.run(2_500_000, Duration::from_millis(300), u64::MAX, tick);
+        assert_ne!(link.bbr.mode, Mode::ProbeRtt);
+    }
+}

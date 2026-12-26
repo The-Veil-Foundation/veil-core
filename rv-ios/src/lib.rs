@@ -1,8 +1,5 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-#[cfg(target_os = "ios")]
-#[path = "../../rv-desktop/src/geodat.rs"]
-mod geodat;
 mod journal;
 
 use std::collections::HashMap;
@@ -88,14 +85,7 @@ fn log_settings<'a>(debug: bool, level: &str, dir: &'a str) -> (log::LevelFilter
 }
 
 fn load_geo(dir: &str, profile: &str, user_rules: &str) -> rv_core::geo::GeoData {
-    let dir = std::path::Path::new(dir);
-    #[cfg(target_os = "ios")]
-    return geodat::load_dat_dir(dir, user_rules, profile);
-    #[cfg(not(target_os = "ios"))]
-    {
-        let _ = (profile, user_rules);
-        rv_core::geo::load_dir(dir)
-    }
+    rv_core::geodat::load_dat_dir(std::path::Path::new(dir), user_rules, profile)
 }
 
 fn purge() {
@@ -143,7 +133,9 @@ pub extern "C" fn rv_version() -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rv_set_quiet(quiet: i32) {
-    rv_core::engine::set_quiet(quiet != 0);
+    let quiet = quiet != 0;
+    rv_net::pace::set_quiet(quiet);
+    rv_core::engine::set_quiet(quiet);
 }
 
 #[unsafe(no_mangle)]
@@ -350,9 +342,11 @@ fn start(
     let system_dns: rv_core::engine::SystemDns = Default::default();
     let on_failing: Option<rv_core::engine::Failing> = on_failing_cb.map(|cb| -> rv_core::engine::Failing {
         let c = ctx;
-        Arc::new(move || {
-            let c = c;
-            cb(c.0);
+        Arc::new(move |failing| {
+            if failing {
+                let c = c;
+                cb(c.0);
+            }
         })
     });
     let Prepared { profile: profile_owned, geo, opts, chained, fragmented } =
@@ -863,7 +857,8 @@ pub extern "C" fn rv_services(
         tune.apply(&mut profile)?;
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         let timeout = std::time::Duration::from_millis(if timeout_ms > 0 { timeout_ms as u64 } else { 10000 });
-        let res = rt.block_on(rv_core::services::services(&profile, None, timeout));
+        let services = rv_core::services::Service::list(&tune_json);
+        let res = rt.block_on(rv_core::services::services(&profile, None, timeout, &services));
         rt.shutdown_background();
         let map: serde_json::Map<String, serde_json::Value> =
             res.into_iter().map(|(k, a)| (k.to_string(), serde_json::json!(a.name()))).collect();

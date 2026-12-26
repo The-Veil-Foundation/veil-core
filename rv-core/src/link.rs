@@ -29,7 +29,7 @@ pub fn share_link(ob: &Outbound, name: &str) -> Option<String> {
         OutboundKind::Hysteria2(h) => ("hysteria2", h.auth.clone(), h.address.as_str(), h.port),
         OutboundKind::Shadowsocks(s) => {
             let user = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{}:{}", s.method, s.password));
-            return Some(format!("ss://{user}@{}:{}#{}", host_part(&s.address), s.port, enc(name)));
+            return Some(format!("ss://{user}@{}:{}#{}", rv_net::host_part(&s.address), s.port, enc(name)));
         }
         _ => return None,
     };
@@ -56,26 +56,29 @@ pub fn share_link(ob: &Outbound, name: &str) -> Option<String> {
                     q.push(("pinSHA256", hex_list(&t.pinned_sha256)));
                 }
             }
+            if let Some(fm) = &ob.stream.finalmask.source {
+                q.push(("fm", fm.clone()));
+                return Some(finish(scheme, &format!("{}@", enc(&user)), host, port, &q, name));
+            }
             for m in &ob.stream.finalmask.udp {
                 if let UdpMask::Salamander { password, .. } = m {
                     q.push(("obfs", "salamander".into()));
                     q.push(("obfs-password", password.clone()));
                 }
             }
-            return Some(finish(scheme, &user, host, port, &q, name));
+            return Some(finish(scheme, &format!("{}@", enc(&user)), host, port, &q, name));
         }
         _ => {}
     }
     stream_params(ob, &mut q);
-    Some(finish(scheme, &user, host, port, &q, name))
+    Some(finish(scheme, &format!("{}@", enc(&user)), host, port, &q, name))
 }
 
 fn basic_link(ob: &Outbound, server: &rv_config::ProxyServer, scheme: &str, name: &str) -> String {
     let mut q = Vec::new();
     stream_params(ob, &mut q);
     let user = server.auth.as_ref().map(|(u, p)| format!("{}:{}@", enc(u), enc(p))).unwrap_or_default();
-    let query = q.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect::<Vec<_>>().join("&");
-    format!("{scheme}://{user}{}:{}?{query}#{}", host_part(&server.address), server.port, enc(name))
+    finish(scheme, &user, &server.address, server.port, &q, name)
 }
 
 fn vmess_link(ob: &Outbound, v: &rv_config::Vmess, name: &str) -> String {
@@ -98,7 +101,7 @@ fn vmess_link(ob: &Outbound, v: &rv_config::Vmess, name: &str) -> String {
         Network::TcpHttpHeader => value["type"] = serde_json::json!("http"),
         _ => {}
     }
-    for k in ["pbk", "sid", "allowInsecure", "pcs", "vcn", "extra"] {
+    for k in ["pbk", "sid", "allowInsecure", "pcs", "vcn", "extra", "fm"] {
         if !get(k).is_empty() {
             value[k] = serde_json::json!(get(k));
         }
@@ -182,6 +185,9 @@ fn stream_params(ob: &Outbound, q: &mut Vec<(&'static str, String)>) {
             if !t.verify_names.is_empty() {
                 q.push(("vcn", t.verify_names.join(",")));
             }
+            if !t.ech.is_empty() {
+                q.push(("ech", t.ech.clone()));
+            }
         }
         Security::Reality(r) => {
             q.push(("security", "reality".into()));
@@ -189,13 +195,16 @@ fn stream_params(ob: &Outbound, q: &mut Vec<(&'static str, String)>) {
             q.push(("fp", if r.fingerprint.is_empty() { "chrome".into() } else { r.fingerprint.clone() }));
             q.push(("pbk", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r.public_key)));
             let len = r.short_id.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            q.push(("sid", r.short_id[..len].iter().map(|b| format!("{b:02x}")).collect()));
+            q.push(("sid", crate::hex(&r.short_id[..len])));
         }
+    }
+    if let Some(fm) = &ob.stream.finalmask.source {
+        q.push(("fm", fm.clone()));
     }
 }
 
 fn hex_list(h: &[[u8; 32]]) -> String {
-    h.iter().map(|x| x.iter().map(|b| format!("{b:02x}")).collect::<String>()).collect::<Vec<_>>().join(",")
+    h.iter().map(|x| crate::hex(x)).collect::<Vec<_>>().join(",")
 }
 
 fn with_ed(path: &str, early: usize) -> String {
@@ -205,7 +214,7 @@ fn with_ed(path: &str, early: usize) -> String {
 
 fn finish(scheme: &str, user: &str, host: &str, port: u16, q: &[(&str, String)], name: &str) -> String {
     let query: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect();
-    let mut s = format!("{scheme}://{}@{}:{port}", enc(user), host_part(host));
+    let mut s = format!("{scheme}://{user}{}:{port}", rv_net::host_part(host));
     if !query.is_empty() {
         s.push('?');
         s.push_str(&query.join("&"));
@@ -215,12 +224,8 @@ fn finish(scheme: &str, user: &str, host: &str, port: u16, q: &[(&str, String)],
     s
 }
 
-fn host_part(h: &str) -> String {
-    if h.contains(':') { format!("[{h}]") } else { h.to_string() }
-}
-
-fn uuid(id: &[u8; 16]) -> String {
-    let h: String = id.iter().map(|b| format!("{b:02x}")).collect();
+pub(crate) fn uuid(id: &[u8; 16]) -> String {
+    let h = crate::hex(id);
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
@@ -273,6 +278,28 @@ mod tests {
             "hysteria2://auth@hy.example:443?sni=hy.example&pinSHA256=1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988#hp",
         ] {
             assert_eq!(roundtrip(l), l, "{l}");
+        }
+    }
+
+    #[test]
+    fn header_custom_survives_every_link() {
+        let fm = |k: &str, v: serde_json::Value| serde_json::json!({k: [{"type": "header-custom", "settings": v}]}).to_string();
+        let tcp = super::enc(&fm("tcp", serde_json::json!({"clients": [[{"packet": "hi", "type": "str"}]]})));
+        let udp = super::enc(&fm("udp", serde_json::json!({"client": [{"rand": 4}], "mode": "prefix"})));
+        let id = "9205c503-358f-4d8d-a081-20c98eddf64a";
+        for l in [
+            format!("vless://{id}@h.example:443?encryption=none&type=tcp&security=none&fm={tcp}#v"),
+            format!("trojan://pw@t.example:443?type=tcp&security=tls&sni=t.example&fm={tcp}#t"),
+            format!("hysteria2://auth@hy.example:443?sni=hy.example&fm={udp}#h"),
+            format!("vmess://{id}@h.example:443?encryption=auto&type=tcp&security=none&fm={tcp}#m"),
+        ] {
+            let a = rv_config::parse_subscription(&l).unwrap().remove(0);
+            let b = rv_config::parse_subscription(&roundtrip(&l)).unwrap().remove(0);
+            let mask = |p: &rv_config::Profile| format!("{:?}", p.main_outbound().unwrap().stream.finalmask);
+            assert!(mask(&a).contains("Custom("), "{l}");
+            assert_eq!(mask(&a), mask(&b));
+            let text = crate::describe::details(&l, &a.remarks).unwrap().to_string();
+            assert!(text.contains("свой заголовок"), "{text}");
         }
     }
 

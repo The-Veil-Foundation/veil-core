@@ -706,12 +706,23 @@ impl PacketNumber {
         if !enabled {
             return Self::new(n, largest_acked.unwrap_or(0));
         }
-        // quic-go: минимум два байта, до первого ACK учитывается и пакет 0.
         let unacked = largest_acked.map_or(n + 1, |acked| n - acked);
         if unacked < 1 << 15 {
             Self::U16(n as u16)
         } else if unacked < 1 << 23 {
             Self::U24(n as u32)
+        } else {
+            Self::U32(n as u32)
+        }
+    }
+
+    pub(crate) fn for_chrome(n: u64, largest_acked: Option<u64>, cwnd_packets: u64) -> Self {
+        let unacked = largest_acked.map_or(n + 1, |acked| n - acked);
+        let delta = unacked.max(cwnd_packets);
+        if delta < (1 << 8) / 4 {
+            Self::U8(n as u8)
+        } else if delta < (1 << 16) / 4 {
+            Self::U16(n as u16)
         } else {
             Self::U32(n as u32)
         }

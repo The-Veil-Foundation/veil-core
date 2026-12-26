@@ -597,3 +597,26 @@ fn yggdrasil_outbound_and_ip_detection() {
     let ps = parse_subscription(&bad).unwrap();
     assert!(matches!(ps[0].outbounds[0].kind, OutboundKind::Unsupported { .. }));
 }
+
+#[test]
+fn slim_reading_differs_only_by_routing_rules() {
+    let text = r#"[{"remarks":"🇳🇱 a","n":[1,-2,3.5,true,null,"\u0041"],"Routing":{"domainStrategy":"AsIs","Rules":[{"domain":["x"]}],"balancers":[{"tag":"b","rules":[1]}]},
+        "outbounds":[{"tag":"p","settings":{"routing":{"rules":["kept"]}}}]},"vless://x@h:1#l"]"#;
+    let mut full: Value = serde_json::from_str(text).unwrap();
+    full[0]["Routing"].as_object_mut().unwrap().remove("Rules");
+    assert_eq!(slim::parse(text).unwrap(), full);
+    assert_eq!(slim::parse(FIXTURE).unwrap(), serde_json::from_str::<Value>(FIXTURE).unwrap());
+    for bad in ["[1,]", "{\"a\":1", "[] x", ""] {
+        assert!(slim::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn one_profile_is_picked_out_of_the_file() {
+    let list = "\u{feff} [{\"remarks\":\"a\",\"n\":1},{\"remarks\":\"b\",\"n\":2},{\"remarks\":\"b\",\"n\":3}]";
+    assert_eq!(raw_profile(list, Some("b")).unwrap()["n"], 2);
+    assert_eq!(raw_profile(list, None).unwrap()["n"], 1);
+    assert!(raw_profile(list, Some("c")).is_none());
+    assert_eq!(raw_profile("{\"remarks\":\"x\"}", Some("x")).unwrap()["remarks"], "x");
+    assert!(raw_profile("vless://u@h:443#a", Some("a")).is_none());
+}

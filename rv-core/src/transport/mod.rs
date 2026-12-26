@@ -142,10 +142,8 @@ impl Stream {
                     t.server_name.clone()
                 } else if !dialer.reality && address.parse::<std::net::IpAddr>().is_err() {
                     address.to_string()
-                } else if address.contains(':') {
-                    format!("[{address}]:{port}")
                 } else {
-                    format!("{address}:{port}")
+                    format!("{}:{port}", rv_net::host_part(address))
                 };
                 Kind::Grpc(grpc::Pool::new(g, dialer.clone(), authority))
             }

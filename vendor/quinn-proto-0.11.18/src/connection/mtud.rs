@@ -72,8 +72,6 @@ impl MtuDiscovery {
     }
 
     /// Returns the amount of bytes that should be sent as an MTU probe, if any
-    ///
-    /// `go_srtt` — поиск как у quic-go (`mtuFinder`) с этим сглаженным RTT.
     pub(crate) fn poll_transmit(
         &mut self,
         now: Instant,
@@ -251,10 +249,6 @@ impl EnabledMtuDiscovery {
         None
     }
 
-    /// quic-go `mtuFinder`: первая проба через 5·SRTT после начала (рукопожатия), дальше не
-    /// чаще одной в полёте и раз в 5·SRTT; размер — середина между подтверждённым и меньшим
-    /// потерянным; поиск один, кончается, когда разница не больше 21 байта. Таймера нет: проба
-    /// уходит, когда соединение и так отправляет.
     fn poll_transmit_go(
         &mut self,
         now: Instant,
@@ -280,7 +274,6 @@ impl EnabledMtuDiscovery {
         }
         let max = go.lost.iter().take_while(|&&v| v != 0).last().copied().unwrap_or(state.lower_bound);
         if max.saturating_sub(state.lower_bound) <= 21 {
-            // quic-go больше не ищет.
             self.phase = Phase::Complete(now + Duration::from_secs(10 * 365 * 24 * 3600));
             return None;
         }
@@ -307,7 +300,6 @@ impl EnabledMtuDiscovery {
                     let size = state.last_probed_mtu;
                     state.lower_bound = size;
                     go.last_lost = false;
-                    // Убрать из потерянных всё, что не больше подтверждённого размера.
                     let keep: Vec<u16> = go.lost.iter().copied().filter(|&v| v != 0 && v > size).collect();
                     go.lost = [0; 3];
                     go.lost[..keep.len()].copy_from_slice(&keep);
@@ -370,15 +362,12 @@ struct SearchState {
     in_flight_probe: Option<u64>,
     /// Lost probes at the current probe size
     lost_probe_count: usize,
-    /// Поиск в режиме quic-go
     go: Option<GoSearch>,
 }
 
-/// Состояние quic-go `mtuFinder` сверх общего: `lower_bound` — его `min`.
 #[derive(Debug, Clone, Copy)]
 struct GoSearch {
     last_sent: Instant,
-    /// Потерянные размеры по возрастанию, 0 — пусто; первый — верхняя граница.
     lost: [u16; 3],
     last_lost: bool,
 }
@@ -1108,7 +1097,6 @@ mod tests {
         let mut mtud = MtuDiscovery::new(1280, 1200, None, config);
         let srtt = Duration::from_millis(10);
         let start = Instant::now();
-        // Первая проба — не раньше 5·SRTT после начала.
         assert_eq!(mtud.poll_transmit(start, 0, Some(srtt)), None);
         assert_eq!(mtud.poll_transmit(start + srtt * 4, 0, Some(srtt)), None);
         let mut now = start + srtt * 5;
@@ -1116,7 +1104,6 @@ mod tests {
         for pn in 0..10 {
             let Some(size) = mtud.poll_transmit(now, pn, Some(srtt)) else { break };
             sizes.push(size);
-            // Пока проба в полёте — новых нет.
             assert_eq!(mtud.poll_transmit(now + srtt * 10, pn + 100, Some(srtt)), None);
             assert!(mtud.on_acked(SpaceId::Data, pn, size));
             assert_eq!(mtud.poll_transmit(now + srtt * 4, pn + 1, Some(srtt)), None);
@@ -1124,7 +1111,6 @@ mod tests {
         }
         assert_eq!(sizes, [1366, 1409, 1430, 1441]);
         assert_eq!(mtud.current_mtu(), 1441);
-        // Потеря: следующая проба — середина между подтверждённым и потерянным.
         let mut mtud = MtuDiscovery::new(1280, 1200, None, config);
         assert_eq!(mtud.poll_transmit(start, 0, Some(srtt)), None);
         assert_eq!(mtud.poll_transmit(start + srtt * 5, 0, Some(srtt)), Some(1366));

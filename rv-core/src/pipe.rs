@@ -11,7 +11,10 @@ use tokio::time::Instant;
 pub const CONN_IDLE: Duration = Duration::from_secs(300);
 pub const HALF_IDLE: Duration = Duration::from_secs(5);
 
-const BUF: usize = 64 * 1024;
+#[cfg(any(feature = "low-memory", target_os = "ios", target_os = "android"))]
+pub const BUF: usize = 16 * 1024;
+#[cfg(not(any(feature = "low-memory", target_os = "ios", target_os = "android")))]
+pub const BUF: usize = 64 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const IDLE_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 const REARM: Duration = Duration::from_secs(1);
@@ -463,6 +466,16 @@ mod tests {
         };
         let (r, ()) = tokio::join!(copy(&mut local, &mut remote, Duration::from_secs(u64::MAX)), close);
         assert!(!r.idle && r.error.is_none());
+    }
+
+    #[test]
+    fn buffer_size_matches_platform_and_feature() {
+        let expected = if cfg!(any(feature = "low-memory", target_os = "ios", target_os = "android")) {
+            16 * 1024
+        } else {
+            64 * 1024
+        };
+        assert_eq!(BUF, expected);
     }
 
     #[tokio::test(start_paused = true)]

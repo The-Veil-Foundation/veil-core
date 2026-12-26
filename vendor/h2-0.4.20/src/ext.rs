@@ -5,14 +5,10 @@ use crate::hpack::BytesStr;
 use bytes::Bytes;
 use std::fmt;
 
-/// Wire order for request pseudo headers. Select by transport, never by content type:
-/// XHTTP stream-one uses application/grpc but is sent by Go's HTTP transport.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PseudoHeaderOrder {
-    /// Go net/http: authority, method, path, scheme.
     #[default]
     GoHttp,
-    /// grpc-go: method, scheme, path, authority.
     Grpc,
 }
 

@@ -158,7 +158,8 @@ jobs:
             veil-core-darwin-x86_64 \
             veil-core-linux-x86_64 \
             veil-core-windows-x86_64.exe \
-            veil-core-android-jniLibs.zip > SHA256SUMS)
+            veil-core-android-jniLibs.zip \
+            veil-core-ios-xcframework.zip > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
 
@@ -173,4 +174,5 @@ jobs:
             dist/veil-core-linux-x86_64
             dist/veil-core-windows-x86_64.exe
             dist/veil-core-android-jniLibs.zip
+            dist/veil-core-ios-xcframework.zip
             dist/SHA256SUMS

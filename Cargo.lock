@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "rv-android"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "android_logger",
  "base64",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "rv-cli"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "rv-config",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "rv-config"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "base64",
  "hex",
@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "rv-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "aes",
  "base64",
@@ -1695,14 +1695,14 @@ dependencies = [
 
 [[package]]
 name = "rv-dbus"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rv-desktop"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "base64",
  "libc",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "rv-host"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "base64",
  "libc",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "rv-ios"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libc",
  "log",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "rv-net"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "h2",
@@ -1783,11 +1783,11 @@ dependencies = [
 
 [[package]]
 name = "rv-plugin-abi"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "rv-rules"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "aho-corasick",
  "regex-lite",
@@ -1798,21 +1798,21 @@ dependencies = [
 
 [[package]]
 name = "rv-service"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rv-stats"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rv-tls"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "aes",
  "brotli-decompressor",
@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "rv-tray"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libc",
  "rv-dbus",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "rv-tun"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libc",
  "rv-stats",
@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "rv-vless"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "rand",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "rv-xhttp"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "async-compression",
  "base64",

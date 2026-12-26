@@ -4,7 +4,7 @@ members = ["rv-plugin-abi", "rv-config", "rv-tls", "rv-net", "rv-vless", "rv-cor
 
 [workspace.package]
 edition = "2024"
-version = "0.2.7"
+version = "0.2.8"
 license = "GPL-3.0-or-later"
 
 [profile.release]

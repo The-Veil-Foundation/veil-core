@@ -60,7 +60,7 @@ pub struct StreamSettings {
     pub ws_settings: Option<WsSettings>,
     pub httpupgrade_settings: Option<HttpUpgradeSettings>,
     pub hysteria_settings: Option<HysteriaStream>,
-    pub finalmask: Option<FinalMask>,
+    pub finalmask: Option<Value>,
     pub sockopt: Option<SockOpt>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -76,6 +76,7 @@ pub struct TlsSettings {
     pub allow_insecure: Option<bool>,
     pub pinned_peer_cert_sha256: Option<String>,
     pub verify_peer_cert_by_name: Option<String>,
+    pub ech_config_list: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +172,7 @@ pub struct QuicParams {
     pub max_incoming_streams: Option<i64>,
     #[serde(rename = "disablePathMTUDiscovery")]
     pub disable_path_mtu_discovery: Option<bool>,
+    pub disable_chrome_parrot: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -199,15 +201,15 @@ pub struct HappyEyeballs {
 }
 
 #[derive(Deserialize)]
-pub struct VlessSettings {
-    pub vnext: Vec<VlessServer>,
+pub struct Vnext<U> {
+    pub vnext: Vec<VnextServer<U>>,
 }
 
 #[derive(Deserialize)]
-pub struct VlessServer {
+pub struct VnextServer<U> {
     pub address: String,
     pub port: u16,
-    pub users: Vec<VlessUser>,
+    pub users: Vec<U>,
 }
 
 #[derive(Deserialize)]
@@ -215,18 +217,6 @@ pub struct VlessUser {
     pub id: String,
     pub encryption: Option<String>,
     pub flow: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct VmessSettings {
-    pub vnext: Vec<VmessServer>,
-}
-
-#[derive(Deserialize)]
-pub struct VmessServer {
-    pub address: String,
-    pub port: u16,
-    pub users: Vec<VmessUser>,
 }
 
 #[derive(Deserialize)]
@@ -301,7 +291,7 @@ fn string_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Stri
 }
 
 const FIELDS: &str = "remarks outbounds routing dns burstObservatory observatory policy meta serverDescription tag protocol settings streamSettings mux proxySettings transportLayer enabled xudpProxyUDP443 method network security tlsSettings realitySettings tcpSettings rawSettings xhttpSettings splithttpSettings grpcSettings wsSettings httpupgradeSettings hysteriaSettings finalmask sockopt serverName alpn fingerprint allowInsecure pinnedPeerCertSha256 verifyPeerCertByName spiderX publicKey password mldsa65Verify shortId header initial_windows_size initialWindowsSize serviceName authority multiMode userAgent user_agent idle_timeout health_check_timeout permit_without_stream path host headers heartbeatPeriod auth udpIdleTimeout tcp udp quicParams type congestion bbrProfile brutalUp brutalDown udpHop ports interval initStreamReceiveWindow maxStreamReceiveWindow initConnectionReceiveWindow maxConnectionReceiveWindow maxIdleTimeout keepAlivePeriod disablePathMTUDiscovery tcpKeepAliveIdle tcpKeepAliveInterval tcpMaxSeg tcpUserTimeout tcpWindowClamp tcpCongestion tcpcongestion domainStrategy dialerProxy happyEyeballs tryDelayMs prioritizeIPv6 interleave maxConcurrentTry vnext address port users id encryption flow version servers fragment packets length maxSplit inboundTag response nonIPQuery blockTypes rules domain domains ip sourcePort outboundTag balancerTag balancers selector strategy fallbackTag hosts queryStrategy skipFallback finalQuery timeoutMs disableFallback disableFallbackIfMatch disableCache levels connIdle maxRTT baselines expected tolerance costs match regexp value";
-const EXTRA: &str = "probeURL subjectSelector pingConfig destination sampleCount expectedIPs expectIPs unexpectedIPs serveStale serveExpiredTTL enableParallelQuery clientIp useSystemHosts";
+const EXTRA: &str = "echConfigList probeURL subjectSelector pingConfig destination sampleCount expectedIPs expectIPs unexpectedIPs serveStale serveExpiredTTL enableParallelQuery clientIp useSystemHosts";
 
 fn canonical(k: &str) -> Option<&'static str> {
     type Names = (HashMap<&'static str, &'static str>, HashMap<String, &'static str>);

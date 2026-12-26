@@ -1,10 +1,15 @@
 use std::io::Read;
+use std::path::Path;
 use std::time::Duration;
 
 use base64::Engine;
 
+use rv_core::geodat::{self, MAX_DAT};
+use serde_json::Value;
+
 use crate::store::{self, Sub};
 
+const HALF_DAY: Duration = Duration::from_secs(12 * 3600);
 const HAPP_AGENT: &str = "Happ/4.3.0";
 
 fn agent(https_only: bool) -> ureq::Agent {
@@ -287,60 +292,116 @@ fn migrated(url: &str, new_url: Option<String>, new_domain: Option<String>) -> S
     }
 }
 
-const GEO_LISTS_MAX: usize = 256;
-
-fn geo_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('.')
-        && !name.contains("..")
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!@._-".contains(c))
+fn referenced(text: &str) -> Vec<(&'static str, String)> {
+    let smart = [("geosite", "category-ru".to_string()), ("geoip", "ru".to_string())];
+    let more: Vec<_> = geodat::refs(text).into_iter().filter(|x| !smart.contains(x)).collect();
+    smart.into_iter().chain(more).collect()
 }
 
-fn referenced(text: &str) -> Vec<(String, String)> {
-    let mut out = vec![("geosite".to_string(), "category-ru".to_string()), ("geoip".to_string(), "ru".to_string())];
-    for l in text.lines() {
-        let parts: Vec<&str> = l.trim().trim_start_matches("- ").split(',').map(str::trim).collect();
-        if parts.len() >= 2 && (parts[0].eq_ignore_ascii_case("GEOSITE") || parts[0].eq_ignore_ascii_case("GEOIP")) {
-            let item = (parts[0].to_ascii_lowercase(), parts[1].to_ascii_lowercase());
-            if geo_name(&item.1) && !out.contains(&item) && out.len() < GEO_LISTS_MAX {
-                out.push(item);
-            }
-        }
-    }
-    for kind in ["geosite", "geoip"] {
-        let pat = format!("\"{kind}:");
-        let mut rest = text;
-        while let Some(i) = rest.find(&pat) {
-            rest = &rest[i + pat.len()..];
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || "!@._-".contains(*c))
-                .collect::<String>()
-                .trim_start_matches('!')
-                .to_ascii_lowercase();
-            if geo_name(&name)
-                && !(kind == "geoip" && name == "private")
-                && !out.contains(&(kind.to_string(), name.clone()))
-                && out.len() < GEO_LISTS_MAX
-            {
-                out.push((kind.to_string(), name));
-            }
-        }
-    }
-    out
-}
-
-pub fn update_geo(text: &str) {
-    crate::geodat::update(text);
-    let dir = store::geo_dir();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+fn geo_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(300)))
         .build()
-        .into();
+        .into()
+}
+
+fn fresh(path: &Path, age: Duration) -> bool {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|x| x < age)
+}
+
+fn download_dat(url: &str, etag: Option<&Path>, to: &Path) -> Result<Option<String>, String> {
+    let agent = geo_agent();
+    let mut req = agent.get(url);
+    if let Some(e) = etag.and_then(|p| std::fs::read_to_string(p).ok()).filter(|e| !e.trim().is_empty()) {
+        req = req.header("If-None-Match", e.trim());
+    }
+    let mut resp = req.call().map_err(|e| e.to_string())?;
+    match resp.status().as_u16() {
+        200 => {}
+        304 => return Ok(None),
+        s => return Err(format!("http {s}")),
+    }
+    let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    save_dat(resp.body_mut().as_reader(), to)?;
+    Ok(Some(etag))
+}
+
+fn save_dat(from: impl Read, to: &Path) -> Result<(), String> {
+    let mut f = std::fs::File::create(to).map_err(|e| e.to_string())?;
+    let n = std::io::copy(&mut from.take(MAX_DAT + 1), &mut f).map_err(|e| e.to_string())?;
+    if n > MAX_DAT { Err(geodat::too_big()) } else { Ok(()) }
+}
+
+pub fn source(src: &Value, now: bool) -> Result<Value, String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let s = |k: &str| src[k].as_str().unwrap_or_default();
+    let (dir, id) = (store::geo_dir(), s("id"));
+    if geodat::tags(&serde_json::json!([id])).is_empty() {
+        return Err(format!("bad geo source {id}"));
+    }
+    let part = |ext: &str| dir.join(format!("src-{id}.{ext}"));
+    let (etag, tmp) = (part("etag"), part("tmp"));
+    let have = !geodat::info(&dir, id).is_null();
+    if have && !now && fresh(&etag, HALF_DAY) {
+        return Ok(geodat::info(&dir, id));
+    }
+    let got = if s("file").is_empty() {
+        download_dat(s("url"), have.then_some(&etag), &tmp)
+            .map_err(|e| format!("{}: {e}", rv_core::lang::t("Не удалось скачать файл", "Couldn't download the file")))
+    } else {
+        std::fs::File::open(s("file")).map_err(|e| e.to_string()).and_then(|f| save_dat(f, &tmp)).map(|_| Some(String::new()))
+    };
+    let r = got.and_then(|new| match new {
+        Some(new) => geodat::put(&dir, id, &tmp).map(|_| new),
+        None => std::fs::read_to_string(&etag).map_err(|e| e.to_string()),
+    });
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&etag, r?).map_err(|e| e.to_string())?;
+    Ok(geodat::info(&dir, id))
+}
+
+fn subscription_dat(dir: &Path, w: &geodat::Want) -> Result<usize, String> {
+    let etag = dir.join(format!("{}-{}.etag", w.kind, w.tag));
+    let tmp = dir.join(format!("{}-{}.tmp", w.kind, w.tag));
+    let r = download_dat(&w.url, w.ready.then_some(&etag), &tmp).and_then(|new| {
+        let Some(new) = new else { return Ok(0) };
+        let n = geodat::extract(dir, w.kind, &w.tag, &w.names, &tmp)?;
+        std::fs::write(&etag, new).map_err(|e| e.to_string())?;
+        Ok(n)
+    });
+    let _ = std::fs::remove_file(&tmp);
+    r
+}
+
+pub fn update_rules(req: &Value) {
+    let dir = store::geo_dir();
+    for src in req["geo"].as_array().into_iter().flatten().filter(|s| s["url"].as_str().is_some_and(|u| !u.is_empty())) {
+        if let Err(e) = source(src, false) {
+            tracing::warn!("geo source {}: {e}", src["name"]);
+        }
+    }
+    update_geo(&geodat::Own::new(&dir, &req["geo"]).rules(req["text"].as_str().unwrap_or_default()));
+}
+
+pub fn update_geo(text: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = store::geo_dir();
+    for w in geodat::wants(text, &dir) {
+        match subscription_dat(&dir, &w).or_else(|_| subscription_dat(&dir, &w)) {
+            Ok(n) => tracing::info!("geo {} from subscription: {n} of {} lists", w.kind, w.names.len()),
+            Err(e) => tracing::warn!("geo {} from subscription: {e}", w.kind),
+        }
+    }
+    let agent = geo_agent();
     for (kind, name) in referenced(text) {
+        let path = dir.join(format!("{kind}-{name}.list"));
+        if fresh(&path, HALF_DAY) {
+            continue;
+        }
         let urls = [
             format!("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/{kind}/{name}.list"),
             format!("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/{kind}/{name}.list"),
@@ -355,7 +416,6 @@ pub fn update_geo(text: &str) {
             }
             let mut body = String::new();
             if resp.body_mut().as_reader().take(64 << 20).read_to_string(&mut body).is_ok() && !body.trim().is_empty() {
-                let path = dir.join(format!("{kind}-{name}.list"));
                 let tmp = path.with_extension("tmp");
                 if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
                     tracing::info!("geo {kind}:{name} updated");
@@ -369,10 +429,7 @@ pub fn update_geo(text: &str) {
 pub fn ensure_geo() {
     let dir = store::geo_dir();
     let week = Duration::from_secs(7 * 24 * 3600);
-    let fresh = |f: &str| {
-        std::fs::metadata(dir.join(f)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < week)
-    };
-    if !fresh("geosite-category-ru.list") || !fresh("geoip-ru.list") {
+    if !fresh(&dir.join("geosite-category-ru.list"), week) || !fresh(&dir.join("geoip-ru.list"), week) {
         std::thread::spawn(|| update_geo(""));
     }
 }
@@ -406,15 +463,41 @@ mod tests {
         assert_eq!(text(Some("base64:0J/RgNC40LLQtdGC".into())).as_deref(), Some("Привет"));
         assert_eq!(text(Some(" plain ".into())).as_deref(), Some("plain"));
         let r = referenced(r#"{"domain":["geosite:youtube","geosite:!cn"],"ip":["geoip:private","geoip:NL"]}"#);
-        assert!(r.contains(&("geosite".into(), "youtube".into())));
-        assert!(r.contains(&("geosite".into(), "cn".into())));
-        assert!(r.contains(&("geoip".into(), "nl".into())));
-        assert!(!r.contains(&("geoip".into(), "private".into())));
+        assert!(r.contains(&("geosite", "youtube".into())));
+        assert!(r.contains(&("geosite", "cn".into())));
+        assert!(r.contains(&("geoip", "nl".into())));
+        assert!(!r.contains(&("geoip", "private".into())));
         let json = base64::engine::general_purpose::STANDARD.encode(r#"{"GlobalProxy":"true"}"#);
         assert!(happ_routing(Some(format!("happ://routing/onadd/{json}"))).is_some());
         assert!(happ_routing(Some("happ://routing/off".into())).is_none());
         assert_eq!(migrated("https://a.example/sub/x?y=1", None, Some("b.example".into())), "https://b.example/sub/x?y=1");
         assert_eq!(migrated("https://a.example/s", Some("https://c.example/t".into()), None), "https://c.example/t");
+    }
+
+    #[test]
+    fn a_cut_download_keeps_the_working_list() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("rynet-geo-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/geosite.dat", server.local_addr().unwrap());
+        let dat = b"\x0a\x15\x0a\x02RU\x12\x0f\x08\x02\x12\x0bnew.example\x0a\x17\x0a\x02ZZ\x12\x11\x08\x02\x12\x0dother.example".to_vec();
+        std::thread::spawn(move || {
+            for sent in [23, dat.len()] {
+                let (mut s, _) = server.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", dat.len());
+                let _ = s.write_all(&dat[..sent]);
+            }
+        });
+        let w = geodat::wants(&format!(r#"{{"geositeurl":"{url}","ProxySites":["geosite:ru"]}}"#), &dir).remove(0);
+        let path = dir.join(format!("geosite-{}-ru.list", w.tag));
+        std::fs::write(&path, "old.example\n").unwrap();
+        assert!(subscription_dat(&dir, &w).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old.example\n");
+        assert_eq!(subscription_dat(&dir, &w), Ok(1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "domain:new.example\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -428,18 +511,9 @@ mod tests {
         let r = referenced(
             "GEOSITE,../../../.config/autostart/x,PROXY\nGEOIP,a/b,DIRECT\n- GEOSITE,Google,PROXY\nGEOSITE,x?y#z,PROXY\nGEOIP,..,DIRECT",
         );
-        assert_eq!(r, vec![("geosite".into(), "category-ru".into()), ("geoip".into(), "ru".into()), ("geosite".into(), "google".into())]);
-        assert!(geo_name("category-ads-all") && geo_name("geolocation-!cn") && geo_name("cn@ads"));
-        assert!(
-            !geo_name("")
-                && !geo_name(".hidden")
-                && !geo_name("a..b")
-                && !geo_name("a/b")
-                && !geo_name("a\\b")
-                && !geo_name(&"a".repeat(65))
-        );
+        assert_eq!(r, vec![("geosite", "category-ru".into()), ("geoip", "ru".into()), ("geosite", "google".into())]);
         let many: String = (0..1000).map(|i| format!("GEOSITE,list{i},PROXY\n")).collect();
-        assert_eq!(referenced(&many).len(), GEO_LISTS_MAX);
+        assert_eq!(referenced(&many).len(), 258);
     }
 }
 

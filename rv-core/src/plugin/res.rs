@@ -24,6 +24,8 @@ pub(super) struct Shared {
     pub table: RefCell<Table>,
     pub dead: Cell<bool>,
     pub apps: Cell<u32>,
+    pub owners: Cell<u32>,
+    pub live: Cell<u64>,
     pub tun: RefCell<Option<Rc<super::tun::Stack>>>,
     pub tun_up: tokio::sync::Notify,
     pub queued: Cell<usize>,
@@ -37,6 +39,8 @@ impl Shared {
             table: RefCell::new(Table::default()),
             dead: Cell::new(false),
             apps: Cell::new(0),
+            owners: Cell::new(0),
+            live: Cell::new(0),
             tun: RefCell::new(None),
             tun_up: tokio::sync::Notify::new(),
             queued: Cell::new(0),
@@ -60,7 +64,7 @@ impl Shared {
     }
 }
 
-fn push(shared: &Weak<Shared>, kind: u32, h: u32) {
+pub(super) fn push(shared: &Weak<Shared>, kind: u32, h: u32) {
     if let Some(s) = shared.upgrade() {
         s.push(kind, h, 0);
     }
@@ -505,17 +509,11 @@ impl Prefixed {
     }
 
     fn poll_owed(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.write_at < self.write.len() {
-            let n = std::task::ready!(Pin::new(&mut self.io).poll_write(cx, &self.write[self.write_at..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.write_at += n;
-            if self.write_at == self.write.len() {
-                self.write = Vec::new();
-                self.write_at = 0;
-                std::task::ready!(Pin::new(&mut self.io).poll_flush(cx))?;
-            }
+        if !self.write.is_empty() {
+            std::task::ready!(rv_net::poll_write_all(&mut self.io, cx, &self.write, &mut self.write_at))?;
+            self.write = Vec::new();
+            self.write_at = 0;
+            std::task::ready!(Pin::new(&mut self.io).poll_flush(cx))?;
         }
         if self.shut {
             std::task::ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;

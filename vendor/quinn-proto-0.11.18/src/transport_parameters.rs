@@ -110,8 +110,8 @@ macro_rules! make_struct {
             /// This field is initialized only for outgoing `TransportParameters` instances and
             /// is set to `None` for `TransportParameters` received from a peer.
             pub(crate) write_order: Option<[u8; TransportParameterId::SUPPORTED.len()]>,
-            /// Go explicitly serializes zero incoming stream limits.
             pub(crate) explicit_stream_limits: bool,
+            pub(crate) chrome: Option<ChromeParams>,
         }
 
         // We deliberately don't implement the `Default` trait, since that would be public, and
@@ -136,6 +136,7 @@ macro_rules! make_struct {
                     grease_transport_parameter: None,
                     write_order: None,
                     explicit_stream_limits: false,
+                    chrome: None,
                 }
             }
         }
@@ -165,7 +166,6 @@ impl TransportParameters {
             max_idle_timeout: config.max_idle_timeout.unwrap_or(VarInt(0)),
             disable_active_migration: server_config.is_some_and(|c| !c.migration),
             active_connection_id_limit: if endpoint_config.quic_go_compat {
-                // quic.DialEarly: нулевой source CID, но quic-go всё равно объявляет 4.
                 4
             } else if cid_gen.cid_len() == 0 {
                 2 // i.e. default, i.e. unsent
@@ -173,13 +173,9 @@ impl TransportParameters {
                 CidQueue::LEN as u32
             }
             .into(),
-            max_datagram_frame_size: if endpoint_config.quic_go_compat {
-                // Без параметра сервер quic-go не шлёт датаграммы вовсе, если сам не допускает их
-                // (AssumePeerMaxDatagramFrameSize: sing-box, mihomo). Значение — 1200, как MaxDatagramFrameSize
-                // клиента Hysteria в xray: сервер xray (apernet quic-go) после пробы MTU считает предел
-                // датаграммы равным самому MTU, без заголовков пакета, и при большем объявленном размере
-                // молча выбрасывает датаграммы длиннее ~1426 байт (ответы UDP примерно от 1400 байт
-                // с заголовком Hysteria) и все фрагментированные.
+            max_datagram_frame_size: if endpoint_config.chrome_parrot && server_config.is_none() {
+                config.datagram_receive_buffer_size.map(|_| VarInt(65536))
+            } else if endpoint_config.quic_go_compat {
                 config.datagram_receive_buffer_size.filter(|_| !config.omit_datagram_param).map(|_| VarInt(1200))
             } else {
                 config.datagram_receive_buffer_size.map(|x| (x.min(u16::MAX.into()) as u16).into())
@@ -193,10 +189,10 @@ impl TransportParameters {
             grease_transport_parameter: Some(if endpoint_config.quic_go_compat {
                 ReservedTransportParameter::go_random(rng)
             } else { ReservedTransportParameter::random(rng) }),
+            chrome: (endpoint_config.chrome_parrot && server_config.is_none()).then(|| ChromeParams::random(rng)),
             write_order: Some({
                 let mut order = std::array::from_fn(|i| i as u8);
                 if endpoint_config.quic_go_compat {
-                    // GREASE, flow-control, idle/MTU, ACK, migration, CIDs, DATAGRAM.
                     order = [11, 3, 4, 5, 2, 6, 7, 0, 1, 9, 8, 13, 10, 17, 16, 12, 15, 18, 14, 19, 20];
                 } else {
                     order.shuffle(rng);
@@ -301,6 +297,90 @@ impl PreferredAddress {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct ChromeParams {
+    order: [u8; 13],
+    grease_version: u32,
+    grease_version_first: bool,
+    grease_id: u64,
+    grease_len: u8,
+    grease_value: [u8; 15],
+}
+
+impl ChromeParams {
+    fn random(rng: &mut impl Rng) -> Self {
+        let mut order = std::array::from_fn(|i| i as u8);
+        order.shuffle(rng);
+        let mut grease_version = rng.random::<u32>().to_be_bytes();
+        for b in &mut grease_version {
+            *b = *b & 0xf0 | 0x0a;
+        }
+        const N_MIN: u64 = ((1 << 30) - 27 + 30) / 31;
+        const N_MAX: u64 = ((1 << 62) - 1 - 27) / 31;
+        let mut grease_value = [0; 15];
+        rng.fill_bytes(&mut grease_value);
+        Self {
+            order,
+            grease_version: u32::from_be_bytes(grease_version),
+            grease_version_first: rng.random(),
+            grease_id: 31 * rng.random_range(N_MIN..N_MAX) + 27,
+            grease_len: rng.random_range(0..=15),
+            grease_value,
+        }
+    }
+}
+
+impl TransportParameters {
+    fn write_chrome<W: BufMut>(&self, c: ChromeParams, w: &mut W) {
+        let varint = |w: &mut W, id: u64, v: VarInt| {
+            w.write_var(id);
+            w.write_var(v.size() as u64);
+            w.write(v);
+        };
+        for idx in c.order {
+            match idx {
+                0 => varint(w, 0x01, self.max_idle_timeout),
+                1 => varint(w, 0x03, self.max_udp_payload_size),
+                2 => varint(w, 0x04, self.initial_max_data),
+                3 => varint(w, 0x05, self.initial_max_stream_data_bidi_local),
+                4 => varint(w, 0x06, self.initial_max_stream_data_bidi_remote),
+                5 => varint(w, 0x07, self.initial_max_stream_data_uni),
+                6 => varint(w, 0x08, self.initial_max_streams_bidi),
+                7 => varint(w, 0x09, self.initial_max_streams_uni),
+                8 => {
+                    let cid = self.initial_src_cid.unwrap_or_else(|| ConnectionId::new(&[]));
+                    w.write_var(0x0f);
+                    w.write_var(cid.len() as u64);
+                    w.put_slice(&cid);
+                }
+                9 => {
+                    w.write_var(0x11);
+                    w.write_var(12);
+                    w.write::<u32>(1);
+                    let (a, b) = if c.grease_version_first { (c.grease_version, 1) } else { (1, c.grease_version) };
+                    w.write::<u32>(a);
+                    w.write::<u32>(b);
+                }
+                10 => {
+                    if let Some(x) = self.max_datagram_frame_size {
+                        varint(w, 0x20, x);
+                    }
+                }
+                11 => {
+                    w.write_var(0x3128);
+                    w.write_var(4);
+                    w.put_slice(b"ORIG");
+                }
+                _ => {
+                    w.write_var(c.grease_id);
+                    w.write_var(c.grease_len as u64);
+                    w.put_slice(&c.grease_value[..c.grease_len as usize]);
+                }
+            }
+        }
+    }
+}
+
 /// Errors encountered while decoding `TransportParameters`
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Error)]
 pub enum Error {
@@ -330,6 +410,9 @@ impl From<UnexpectedEnd> for Error {
 impl TransportParameters {
     /// Encode `TransportParameters` into buffer
     pub fn write<W: BufMut>(&self, w: &mut W) {
+        if let Some(chrome) = self.chrome {
+            return self.write_chrome(chrome, w);
+        }
         for idx in self
             .write_order
             .as_ref()
@@ -584,7 +667,6 @@ impl ReservedTransportParameter {
     fn go_random(rng: &mut impl Rng) -> Self {
         let mut value = Self::random(rng);
         value.id = VarInt(27 + 31 * rng.random::<u8>() as u64);
-        // quic-go draws a length in [0, 15] and fills that many bytes.
         value
     }
 

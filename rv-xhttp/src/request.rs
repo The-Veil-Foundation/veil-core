@@ -422,6 +422,17 @@ impl Config {
     pub fn min_posts_interval_ms(&self) -> Range {
         self.min_interval
     }
+    fn pieces<'a>(&'a self, mut left: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::from_fn(move || {
+            if left.is_empty() {
+                return None;
+            }
+            let n = rand_range(self.normalized_chunk()).max(1) as usize;
+            let (piece, rest) = left.split_at(n.min(left.len()));
+            left = rest;
+            Some(piece)
+        })
+    }
     fn normalized_chunk(&self) -> Range {
         if self.chunk.to != 0 {
             if self.chunk.from < 64 { Range { from: 64, to: 64.max(self.chunk.to) } } else { self.chunk }
@@ -521,27 +532,13 @@ impl Config {
         if let Some(data) = payload {
             match self.data_place.as_str() {
                 "header" => {
-                    let encoded = URL_SAFE_NO_PAD.encode(&data);
-                    let mut left = encoded.as_str();
-                    let mut i = 0;
-                    while !left.is_empty() {
-                        let n = rand_range(self.normalized_chunk()).max(1) as usize;
-                        let take = n.min(left.len());
-                        set(&mut h, &format!("{}-{i}", self.data_key), &left[..take]);
-                        left = &left[take..];
-                        i += 1
+                    for (i, piece) in self.pieces(&URL_SAFE_NO_PAD.encode(&data)).enumerate() {
+                        set(&mut h, &format!("{}-{i}", self.data_key), piece);
                     }
                 }
                 "cookie" => {
-                    let encoded = URL_SAFE_NO_PAD.encode(&data);
-                    let mut left = encoded.as_str();
-                    let mut i = 0;
-                    while !left.is_empty() {
-                        let n = rand_range(self.normalized_chunk()).max(1) as usize;
-                        let take = n.min(left.len());
-                        cookies.push((format!("{}_{}", self.data_key, i), left[..take].into()));
-                        left = &left[take..];
-                        i += 1
+                    for (i, piece) in self.pieces(&URL_SAFE_NO_PAD.encode(&data)).enumerate() {
+                        cookies.push((format!("{}_{i}", self.data_key), piece.into()));
                     }
                 }
                 _ => body = Some(Bytes::from(data)),

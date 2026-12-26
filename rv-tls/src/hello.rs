@@ -43,6 +43,7 @@ const EXT_KEY_SHARE: u16 = 51;
 pub(crate) const EXT_APPLICATION_SETTINGS_NEW: u16 = 17613;
 pub(crate) const EXT_APPLICATION_SETTINGS_OLD: u16 = 17513;
 const EXT_ECH: u16 = 0xfe0d;
+const EXT_TRUST_ANCHORS: u16 = 0xca34;
 const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 
 const GREASE_CIPHER: usize = 0;
@@ -50,7 +51,8 @@ const GREASE_GROUP: usize = 1;
 const GREASE_EXT1: usize = 2;
 const GREASE_EXT2: usize = 3;
 const GREASE_VERSION: usize = 4;
-const GREASE_SEED_LEN: usize = 5;
+const GREASE_SIGALG: usize = 5;
+const GREASE_SEED_LEN: usize = 6;
 
 pub(crate) struct ClientHello {
     pub msg: Vec<u8>,
@@ -255,6 +257,22 @@ const CHROME_SUITES: [u16; 16] =
     [0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035];
 const CHROME_GROUPS: [u16; 5] = [0x0a0a, GROUP_X25519MLKEM768, GROUP_X25519, GROUP_SECP256R1, GROUP_SECP384R1];
 const CHROME_SIGALGS: [u16; 8] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
+const CHROME155_SIGALGS: [u16; 12] = [
+    0x0a0a, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+];
+const CHROME155_TRUST_ANCHORS: [&[u8]; 28] = [
+    &[0x82, 0xdf, 0x13, 0x02, 0x01], &[0x82, 0xdf, 0x13, 0x02, 0x06], &[0x82, 0xdf, 0x13, 0x02, 0x0d],
+    &[0x82, 0xdf, 0x13, 0x02, 0x0e], &[0x82, 0xdf, 0x13, 0x02, 0x0f], &[0x82, 0xdf, 0x13, 0x02, 0x12],
+    &[0x82, 0xdf, 0x13, 0x02, 0x13], &[0x82, 0xdf, 0x13, 0x02, 0x14],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0d], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x13],
+    &[0xd6, 0x79, 0x09, 0x01], &[0xd6, 0x79, 0x09, 0x04], &[0xd6, 0x79, 0x09, 0x05], &[0xd6, 0x79, 0x09, 0x06],
+    &[0xd6, 0x79, 0x09, 0x07], &[0xd6, 0x79, 0x09, 0x08], &[0xd6, 0x79, 0x09, 0x0a], &[0xd6, 0x79, 0x09, 0x0b],
+    &[0xd6, 0x79, 0x09, 0x0c], &[0xd6, 0x79, 0x09, 0x0d], &[0xd6, 0x79, 0x09, 0x0f],
+];
 
 const FIREFOX_SUITES: [u16; 17] = [
     0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
@@ -361,6 +379,14 @@ const EDGE_SUITES: [u16; 16] =
     [GREASE, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035];
 const EDGE_SIGALGS: [u16; 8] = CHROME_SIGALGS;
 
+pub(crate) fn offers_hybrid(fp: Fingerprint) -> bool {
+    match template(fp, "a.example").shares {
+        Shares::GreaseHybrid | Shares::FirefoxReuse | Shares::GoHybridReuse => true,
+        Shares::List(groups) => groups.contains(&GROUP_X25519MLKEM768),
+        Shares::GreaseX25519 | Shares::X25519 | Shares::FirefoxClassical => false,
+    }
+}
+
 fn template(fp: Fingerprint, server_name: &str) -> Template {
     let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let sni = Some(Ext::Raw(EXT_SERVER_NAME, sni_body(server_name)));
@@ -388,6 +414,23 @@ fn template(fp: Fingerprint, server_name: &str) -> Template {
         | Fingerprint::HelloRandomized
         | Fingerprint::HelloRandomizedAlpn
         | Fingerprint::HelloRandomizedNoAlpn => randomized::template(fp, server_name, &[]),
+        Fingerprint::Chrome155 => {
+            let mut t = template(Fingerprint::Chrome, server_name);
+            t.sigalgs = CHROME155_SIGALGS.to_vec();
+            for e in &mut t.exts {
+                if let Ext::Raw(EXT_SIGNATURE_ALGORITHMS, b) = e { b.clear(); }
+            }
+            let mut anchors = Vec::new();
+            for id in CHROME155_TRUST_ANCHORS {
+                put_vec8(&mut anchors, id);
+            }
+            let mut body = Vec::with_capacity(2 + anchors.len());
+            put_u16(&mut body, anchors.len() as u16);
+            body.extend(anchors);
+            let at = t.exts.iter().position(|e| matches!(e, Ext::Raw(EXT_ECH, _))).unwrap();
+            t.exts.insert(at, Ext::Raw(EXT_TRUST_ANCHORS, body));
+            t
+        }
         Fingerprint::Chrome120 | Fingerprint::Chrome131 => {
             let mut t = template(Fingerprint::Chrome, server_name);
             for ext in &mut t.exts {
@@ -455,6 +498,44 @@ fn template(fp: Fingerprint, server_name: &str) -> Template {
         Fingerprint::Edge106 => {
             let mut t = template(Fingerprint::Qq, server_name);
             t.versions = TLS13_12.to_vec();
+            t
+        }
+        Fingerprint::Firefox99 => {
+            let mut t = template(Fingerprint::Firefox105, server_name);
+            t.suites.push(0x000a);
+            t.versions = TLS13_TO_10[1..].to_vec();
+            t
+        }
+        Fingerprint::Firefox102 => {
+            let mut t = template(Fingerprint::Firefox105, server_name);
+            t.alpn.truncate(1);
+            for e in &mut t.exts {
+                if let Ext::Raw(EXT_ALPN, b) = e {
+                    *b = proto_list(&t.alpn);
+                }
+            }
+            t
+        }
+        Fingerprint::Chrome96 => {
+            let mut t = template(Fingerprint::Chrome100, server_name);
+            t.versions = TLS13_TO_10.to_vec();
+            t
+        }
+        Fingerprint::Chrome106 => {
+            let mut t = template(Fingerprint::Chrome100, server_name);
+            t.shuffle = true;
+            t
+        }
+        Fingerprint::Chrome115Pq => {
+            let mut t = template(Fingerprint::Chrome106, server_name);
+            t.groups.insert(1, GROUP_X25519KYBER768);
+            t.shares = Shares::List(vec![GREASE, GROUP_X25519KYBER768, GROUP_X25519]);
+            t
+        }
+        Fingerprint::Chrome120Pq => {
+            let mut t = template(Fingerprint::Chrome115Pq, server_name);
+            t.exts.pop();
+            t.exts.insert(t.exts.len() - 1, Ext::Raw(EXT_ECH, ech_grease_body(&[(1, 1)], &[128, 160, 192, 224])));
             t
         }
         Fingerprint::Qihoo11 => {
@@ -631,6 +712,19 @@ fn gen_hybrid(keys: &mut KeyShareKeys) -> Vec<u8> {
     data
 }
 
+fn gen_kyber(keys: &mut KeyShareKeys) -> Vec<u8> {
+    let data = gen_hybrid(keys);
+    *keys.groups.last_mut().unwrap() = GROUP_X25519KYBER768;
+    [data[1184..].as_ref(), &data[..1184]].concat()
+}
+
+fn share_x25519(k: StaticSecret, keys: &mut KeyShareKeys) -> Vec<u8> {
+    let p = PublicKey::from(&k).to_bytes().to_vec();
+    keys.x25519 = Some(k);
+    keys.groups.push(GROUP_X25519);
+    p
+}
+
 fn gen_nist_hybrid(group: u16, keys: &mut KeyShareKeys) -> Vec<u8> {
     let alg = if group == GROUP_P256MLKEM768 { &agreement::ECDH_P256 } else { &agreement::ECDH_P384 };
     let k = agreement::EphemeralPrivateKey::generate(alg, &SystemRandom::new()).expect("NIST keygen");
@@ -665,19 +759,10 @@ fn key_shares(kind: Shares, grease_group: u16, keys: &mut KeyShareKeys) -> Vec<(
             .map(|group| {
                 let data = match group {
                     GREASE => return (grease_group, vec![0]),
-                    GROUP_X25519 => {
-                        let (k, p) = gen_x25519();
-                        keys.x25519 = Some(k);
-                        keys.groups.push(group);
-                        p.to_vec()
-                    }
+                    GROUP_X25519 => share_x25519(StaticSecret::random(), keys),
                     GROUP_SECP256R1 => gen_p256(keys),
                     GROUP_X25519MLKEM768 => gen_hybrid(keys),
-                    GROUP_X25519KYBER768 => {
-                        let data = gen_hybrid(keys);
-                        *keys.groups.last_mut().unwrap() = group;
-                        [data[1184..].as_ref(), &data[..1184]].concat()
-                    }
+                    GROUP_X25519KYBER768 => gen_kyber(keys),
                     _ => unreachable!("unsupported template share"),
                 };
                 (group, data)
@@ -685,39 +770,23 @@ fn key_shares(kind: Shares, grease_group: u16, keys: &mut KeyShareKeys) -> Vec<(
             .collect(),
         Shares::GoHybridReuse => {
             let hybrid = gen_hybrid(keys);
-            let k = keys.hybrid_x25519.clone().unwrap();
-            let p = PublicKey::from(&k).to_bytes();
-            keys.x25519 = Some(k);
-            keys.groups.push(GROUP_X25519);
-            vec![(GROUP_X25519MLKEM768, hybrid), (GROUP_X25519, p.to_vec())]
+            vec![(GROUP_X25519MLKEM768, hybrid), (GROUP_X25519, share_x25519(keys.hybrid_x25519.clone().unwrap(), keys))]
         }
         Shares::GreaseHybrid => {
             let hybrid = gen_hybrid(keys);
-            let (xk, xp) = gen_x25519();
-            keys.x25519 = Some(xk);
-            keys.groups.push(GROUP_X25519);
-            vec![(grease_group, vec![0]), (GROUP_X25519MLKEM768, hybrid), (GROUP_X25519, xp.to_vec())]
+            let x = share_x25519(StaticSecret::random(), keys);
+            vec![(grease_group, vec![0]), (GROUP_X25519MLKEM768, hybrid), (GROUP_X25519, x)]
         }
         Shares::FirefoxReuse => {
             let hybrid = gen_hybrid(keys);
-            let xk = keys.hybrid_x25519.clone().unwrap();
-            let xp = PublicKey::from(&xk).to_bytes();
-            keys.x25519 = Some(xk);
-            keys.groups.push(GROUP_X25519);
-            let p = gen_p256(keys);
-            vec![(GROUP_X25519MLKEM768, hybrid), (GROUP_X25519, xp.to_vec()), (GROUP_SECP256R1, p)]
+            let x = share_x25519(keys.hybrid_x25519.clone().unwrap(), keys);
+            vec![(GROUP_X25519MLKEM768, hybrid), (GROUP_X25519, x), (GROUP_SECP256R1, gen_p256(keys))]
         }
         Shares::GreaseX25519 => {
-            let (xk, xp) = gen_x25519();
-            keys.x25519 = Some(xk);
-            keys.groups.push(GROUP_X25519);
-            vec![(grease_group, vec![0]), (GROUP_X25519, xp.to_vec())]
+            vec![(grease_group, vec![0]), (GROUP_X25519, share_x25519(StaticSecret::random(), keys))]
         }
         Shares::X25519 | Shares::FirefoxClassical => {
-            let (xk, xp) = gen_x25519();
-            keys.x25519 = Some(xk);
-            keys.groups.push(GROUP_X25519);
-            let mut out = vec![(GROUP_X25519, xp.to_vec())];
+            let mut out = vec![(GROUP_X25519, share_x25519(StaticSecret::random(), keys))];
             if kind == Shares::FirefoxClassical {
                 out.push((GROUP_SECP256R1, gen_p256(keys)));
             }
@@ -732,6 +801,14 @@ fn boring_padding(unpadded: usize) -> Option<usize> {
         Some(if len >= 5 { len - 4 } else { 1 })
     } else {
         None
+    }
+}
+
+fn insert_padding(exts: &mut Vec<(u16, Vec<u8>)>, at: usize, suites: usize) {
+    let head = 2 + 32 + 1 + 32 + 2 + suites * 2 + 2;
+    let ext_len: usize = exts.iter().map(|(_, b)| 4 + b.len()).sum();
+    if let Some(n) = boring_padding(4 + head + 2 + ext_len) {
+        exts.insert(at, (EXT_PADDING, vec![0; n]));
     }
 }
 
@@ -813,6 +890,11 @@ fn build_template(t: Template, fp: Fingerprint, alpn_override: &[Vec<u8>], force
                 }
                 (EXT_SUPPORTED_VERSIONS, o)
             }
+            Ext::Raw(EXT_SIGNATURE_ALGORITHMS, b) if b.is_empty() => {
+                let gv = grease_value(&seed, GREASE_SIGALG);
+                let list: Vec<u16> = sigalgs.iter().map(|&v| if is_grease(v) { gv } else { v }).collect();
+                (EXT_SIGNATURE_ALGORITHMS, u16_list(&list))
+            }
             Ext::Raw(EXT_SERVER_NAME, b) if b.is_empty() => continue,
             Ext::Raw(t, b) => {
                 if t == EXT_APPLICATION_SETTINGS_NEW || t == EXT_APPLICATION_SETTINGS_OLD {
@@ -823,11 +905,7 @@ fn build_template(t: Template, fp: Fingerprint, alpn_override: &[Vec<u8>], force
         });
     }
     if let Some(at) = padding_at {
-        let head = 2 + 32 + 1 + 32 + 2 + suites.len() * 2 + 2;
-        let ext_len: usize = exts.iter().map(|(_, b)| 4 + b.len()).sum();
-        if let Some(n) = boring_padding(4 + head + 2 + ext_len) {
-            exts.insert(at, (EXT_PADDING, vec![0; n]));
-        }
+        insert_padding(&mut exts, at, suites.len());
     }
 
     if alpn.iter().any(|p| p.is_empty() || p.len() > 0xff) {
@@ -846,7 +924,7 @@ fn build_template(t: Template, fp: Fingerprint, alpn_override: &[Vec<u8>], force
         tls13_suites: suites.iter().copied().filter(|s| (0x1301..=0x1303).contains(s)).collect(),
         cert_compression,
         alpn,
-        signature_algorithms: sigalgs,
+        signature_algorithms: sigalgs.into_iter().filter(|v| !is_grease(*v)).collect(),
         supported_groups: groups.into_iter().filter(|g| !is_grease(*g)).collect(),
         alps,
         keys,
@@ -876,12 +954,7 @@ pub(crate) fn rebuild_after_hrr(
             return Err(UTLS_HRR_GROUP_ERROR);
         }
         let data = match selected_group {
-            GROUP_X25519 => {
-                let (k, p) = gen_x25519();
-                keys.x25519 = Some(k);
-                keys.groups.push(GROUP_X25519);
-                p.to_vec()
-            }
+            GROUP_X25519 => share_x25519(StaticSecret::random(), &mut keys),
             GROUP_SECP256R1 => gen_p256(&mut keys),
             GROUP_SECP384R1 => {
                 let k = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P384, &SystemRandom::new()).expect("P-384 keygen");
@@ -892,11 +965,7 @@ pub(crate) fn rebuild_after_hrr(
             }
             GROUP_X25519MLKEM768 => gen_hybrid(&mut keys),
             GROUP_P256MLKEM768 | GROUP_P384MLKEM1024 => gen_nist_hybrid(selected_group, &mut keys),
-            GROUP_X25519KYBER768 => {
-                let data = gen_hybrid(&mut keys);
-                *keys.groups.last_mut().unwrap() = selected_group;
-                [data[1184..].as_ref(), &data[..1184]].concat()
-            }
+            GROUP_X25519KYBER768 => gen_kyber(&mut keys),
             GROUP_SECP521R1 => {
                 let k = crate::p521::Ephemeral::generate().ok_or("P-521 keygen")?;
                 let p = k.public.clone();
@@ -924,11 +993,7 @@ pub(crate) fn rebuild_after_hrr(
     }
     if let Some(at) = exts.iter().position(|e| e.0 == EXT_PADDING) {
         exts.remove(at);
-        let head = 2 + 32 + 1 + 32 + 2 + first.suites_raw.len() * 2 + 2;
-        let ext_len: usize = exts.iter().map(|(_, b)| 4 + b.len()).sum();
-        if let Some(n) = boring_padding(4 + head + 2 + ext_len) {
-            exts.insert(at, (EXT_PADDING, vec![0; n]));
-        }
+        insert_padding(&mut exts, at, first.suites_raw.len());
     }
     if !exts_fit(&exts) {
         return Err("HRR cookie does not fit in ClientHello");

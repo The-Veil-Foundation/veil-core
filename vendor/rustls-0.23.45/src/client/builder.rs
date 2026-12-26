@@ -167,6 +167,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
 
         ClientConfig {
             go_quic_compat: false,
+            chrome_quic: false,
             provider: self.provider,
             alpn_protocols: Vec::new(),
             check_selected_alpn: true,

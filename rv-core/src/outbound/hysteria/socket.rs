@@ -16,8 +16,7 @@ const SALT: usize = 8;
 const RECV_SEGMENTS: usize = 2;
 
 pub struct Salamander {
-    rx: Arc<crate::quic::Rx>,
-    state: Option<quinn::udp::UdpSocketState>,
+    io: Arc<dyn AsyncUdpSocket>,
     gecko: Option<Gecko>,
     psk: Vec<u8>,
     out: Mutex<Out>,
@@ -128,23 +127,20 @@ impl Gecko {
 }
 
 impl Salamander {
-    pub fn new(io: tokio::net::UdpSocket, password: &str, gecko: Option<(u32, u32)>) -> io::Result<Self> {
+    pub const SALT: usize = SALT;
+
+    pub fn new(io: Arc<dyn AsyncUdpSocket>, password: &str, gecko: Option<(u32, u32)>) -> io::Result<Self> {
         if password.len() < 4 {
             return Err(io::Error::other("salamander: password must be at least 4 bytes"));
         }
-        let io = io.into_std()?;
         Ok(Self {
-            state: match gecko {
-                Some(_) => None,
-                None => Some(quinn::udp::UdpSocketState::new((&io).into())?),
-            },
+            io,
             gecko: gecko.map(|(min, max)| Gecko {
                 min: min as usize,
                 max: max as usize,
                 msg_id: std::sync::atomic::AtomicU8::new(0),
                 pending: Mutex::new(std::collections::HashMap::new()),
             }),
-            rx: Arc::new(crate::quic::Rx::new(io)?),
             psk: password.as_bytes().to_vec(),
             out: Mutex::new(Out { buf: Vec::with_capacity(2048), salts: [0; 64 * SALT], used: 64 * SALT }),
         })
@@ -197,14 +193,7 @@ impl Salamander {
     fn poll_recv_gecko(&self, g: &Gecko, cx: &mut Context, buf: &mut IoSliceMut<'_>, meta: &mut RecvMeta) -> Poll<io::Result<usize>> {
         let mut errors = 0;
         loop {
-            let r = ready!(self.rx.poll_recv(cx, |sock| {
-                let raw = unsafe { &mut *(&mut buf[..] as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) };
-                let (n, from) = sock.recv_from(raw)?;
-                let from = from.as_socket().ok_or_else(|| io::Error::other("salamander: bad peer"))?;
-                *meta = RecvMeta { addr: from, len: n, stride: n, ecn: None, dst_ip: None };
-                Ok((1, n))
-            }));
-            match r {
+            match ready!(self.io.poll_recv(cx, std::slice::from_mut(buf), std::slice::from_mut(meta))) {
                 Ok(_) => {
                     let n = meta.len;
                     if n <= SALT {
@@ -241,27 +230,29 @@ impl Salamander {
 
 impl AsyncUdpSocket for Salamander {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(crate::quic::Writable::new(self.rx.clone()))
+        self.io.clone().create_io_poller()
     }
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let mut guard = self.out.lock().unwrap_or_else(|e| e.into_inner());
         let out = &mut *guard;
         out.buf.clear();
-        let Some(state) = &self.state else {
+        if let Some(g) = &self.gecko {
             let d = t.contents;
-            let parts = match &self.gecko {
-                Some(g) if d.first().is_some_and(|b| b & 0x80 != 0) => g.frames(d),
-                _ => vec![d.to_vec()],
-            };
+            let parts = if d.first().is_some_and(|b| b & 0x80 != 0) { g.frames(d) } else { vec![d.to_vec()] };
             for part in parts {
                 out.buf.clear();
                 self.push_masked(out, &part)?;
-                let to = socket2::SockAddr::from(t.destination);
-                self.rx.try_send(|sock| sock.send_to(&out.buf, &to).map(|_| ()))?;
+                self.io.try_send(&Transmit {
+                    destination: t.destination,
+                    ecn: None,
+                    contents: &out.buf,
+                    segment_size: None,
+                    src_ip: None,
+                })?;
             }
             return Ok(());
-        };
+        }
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
         for d in t.contents.chunks(seg) {
             self.push_masked(out, d)?;
@@ -273,7 +264,7 @@ impl AsyncUdpSocket for Salamander {
             segment_size: t.segment_size.map(|s| s + SALT),
             src_ip: t.src_ip,
         };
-        self.rx.try_send(|sock| state.send((&*sock).into(), &masked))
+        self.io.try_send(&masked)
     }
 
     fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
@@ -281,12 +272,8 @@ impl AsyncUdpSocket for Salamander {
         if let Some(g) = &self.gecko {
             return self.poll_recv_gecko(g, cx, &mut bufs[0], &mut meta[0]);
         }
-        let state = self.state.as_ref().expect("state without gecko");
         loop {
-            match ready!(self.rx.poll_recv(cx, |sock| {
-                let n = state.recv((&*sock).into(), bufs, meta)?;
-                Ok((n, crate::quic::recv_bytes(meta, n)))
-            })) {
+            match ready!(self.io.poll_recv(cx, bufs, meta)) {
                 Ok(n) => {
                     for (buf, m) in bufs.iter_mut().zip(meta.iter_mut()).take(n) {
                         self.unmask(buf, m);
@@ -305,19 +292,19 @@ impl AsyncUdpSocket for Salamander {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.rx.local_addr()
+        self.io.local_addr()
     }
 
     fn may_fragment(&self) -> bool {
-        self.state.as_ref().is_none_or(|s| s.may_fragment())
+        self.io.may_fragment()
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.state.as_ref().map_or(1, |s| s.max_gso_segments())
+        if self.gecko.is_some() { 1 } else { self.io.max_transmit_segments() }
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.state.as_ref().map_or(1, |s| s.gro_segments()).max(RECV_SEGMENTS)
+        self.io.max_receive_segments().max(RECV_SEGMENTS)
     }
 }
 
@@ -327,6 +314,12 @@ use crate::quic::GsoGuard;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain() -> Arc<dyn AsyncUdpSocket> {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        Arc::new(crate::quic::Plain::new(sock).unwrap())
+    }
 
     #[derive(Debug, Default)]
     struct NoGso {
@@ -397,8 +390,7 @@ mod tests {
     fn unmask_gro_batch() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let io = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let s = Salamander::new(io, "powered-by-test", None).unwrap();
+            let s = Salamander::new(plain(), "powered-by-test", None).unwrap();
             let plain: [Vec<u8>; 3] = [vec![1; 100], vec![2; 100], vec![3; 40]];
             let mut buf = Vec::new();
             for (i, p) in plain.iter().enumerate() {
@@ -417,10 +409,11 @@ mod tests {
 
     #[tokio::test]
     async fn gecko_frames_longer_than_a_quic_packet_arrive_whole() {
-        let rx = Salamander::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(), "powered-by-test", Some((1900, 2000))).unwrap();
-        let tx = Salamander::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(), "powered-by-test", Some((1900, 2000))).unwrap();
+        let rx = Salamander::new(plain(), "powered-by-test", Some((1900, 2000))).unwrap();
+        let tx = Salamander::new(plain(), "powered-by-test", Some((1900, 2000))).unwrap();
         let packet: Vec<u8> = (0..1300u32).map(|i| (i * 7) as u8 | 0x80).collect();
-        std::future::poll_fn(|cx| crate::quic::Writable::new(tx.rx.clone()).poll_writable_pinned(cx)).await.unwrap();
+        let mut ready = tx.io.clone().create_io_poller();
+        std::future::poll_fn(|cx| ready.as_mut().poll_writable(cx)).await.unwrap();
         tx.try_send(&Transmit { destination: rx.local_addr().unwrap(), ecn: None, contents: &packet, segment_size: None, src_ip: None })
             .unwrap();
         let mut buf = vec![0u8; 1452 * rx.max_receive_segments()];
@@ -460,8 +453,7 @@ mod tests {
     fn keystream_matches_reference() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let io = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let s = Salamander::new(io, "powered-by-test", None).unwrap();
+            let s = Salamander::new(plain(), "powered-by-test", None).unwrap();
             let k = s.key(&[1, 2, 3, 4, 5, 6, 7, 8]);
             let mut h = blake2::Blake2b::<blake2::digest::consts::U32>::new();
             h.update(b"powered-by-test\x01\x02\x03\x04\x05\x06\x07\x08");

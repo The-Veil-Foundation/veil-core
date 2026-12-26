@@ -1,0 +1,14 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>ryNet</title>
+<style>body{font-family:sans-serif;background:#101410;color:#e0e4dd;display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center;text-align:center}
+main{padding:24px;max-width:420px}a{display:block;margin:24px 0 12px;padding:16px;border-radius:100px;background:#8ad5b5;color:#003827;text-decoration:none;font-weight:600}
+p{color:#bfc9c2;line-height:1.4}</style></head><body><main>
+<h1>Передать подписку на компьютер</h1><p>Откройте ryNet на этом телефоне, чтобы выбрать подписку.</p>
+<a id="open" href="#">Открыть в ryNet</a><p>Если кнопка не открывает приложение, установите ryNet и отсканируйте QR-код из него.</p>
+</main><script>
+var k=location.hash.slice(1),h=location.hostname,p=location.port;
+var link='rynet://tv?h='+h+'&p='+p+'&k='+k;
+document.getElementById('open').href='intent://tv?h='+h+'&p='+p+'&k='+k+'#Intent;scheme=rynet;package=dev.yzewe.rynet;end';
+if(!/Android/i.test(navigator.userAgent))document.getElementById('open').href=link;
+setTimeout(function(){location.href=document.getElementById('open').href},300);
+</script></body></html>

@@ -380,7 +380,7 @@ fn emit_client_hello_for_retry(
     if config.go_quic_compat && cx.common.is_quic() {
         use crate::enums::SignatureScheme as S;
         use crate::msgs::enums::ExtensionType as E;
-        exts.preshared_key_modes = None; // session resumption is explicitly disabled
+        exts.preshared_key_modes = None;
         exts.renegotiation_info = Some(crate::msgs::base::PayloadU8::new(Vec::new()));
         exts.signed_certificate_timestamp_request = Some(());
         exts.certificate_signature_schemes = Some(vec![
@@ -400,6 +400,46 @@ fn emit_client_hello_for_retry(
         ].into_iter().filter(|e| used.contains(e)).collect();
     }
 
+    if config.chrome_quic && cx.common.is_quic() {
+        use crate::enums::SignatureScheme as S;
+        use crate::msgs::handshake::{EncryptedClientHello, EncryptedClientHelloOuter, HpkeSymmetricCipherSuite};
+        use crate::msgs::enums::{HpkeAead, HpkeKdf};
+        use crate::msgs::base::PayloadU16;
+        use crate::enums::CertificateCompressionAlgorithm;
+        exts.ec_point_formats = None;
+        exts.extended_master_secret_request = None;
+        exts.renegotiation_info = None;
+        exts.signed_certificate_timestamp_request = None;
+        exts.certificate_status_request = None;
+        exts.session_ticket = None;
+        exts.certificate_signature_schemes = None;
+        exts.signature_schemes = Some(vec![
+            S::ECDSA_NISTP256_SHA256, S::RSA_PSS_SHA256, S::RSA_PKCS1_SHA256,
+            S::ECDSA_NISTP384_SHA384, S::RSA_PSS_SHA384, S::RSA_PKCS1_SHA384,
+            S::RSA_PSS_SHA512, S::RSA_PKCS1_SHA512, S::RSA_PKCS1_SHA1,
+        ]);
+        exts.application_settings = exts.protocols.clone();
+        if exts.certificate_compression_algorithms.is_some() {
+            exts.certificate_compression_algorithms = Some(vec![CertificateCompressionAlgorithm::Brotli]);
+        }
+        if exts.encrypted_client_hello.is_none() {
+            let mut rnd = [0u8; 34];
+            config.provider.secure_random.fill(&mut rnd)?;
+            let len = 128 + 32 * usize::from(rnd[1] & 3) + 16;
+            let mut payload = vec![0u8; len];
+            config.provider.secure_random.fill(&mut payload)?;
+            exts.encrypted_client_hello = Some(EncryptedClientHello::Outer(EncryptedClientHelloOuter {
+                cipher_suite: HpkeSymmetricCipherSuite { kdf_id: HpkeKdf::HKDF_SHA256, aead_id: HpkeAead::AES_128_GCM },
+                config_id: rnd[0],
+                enc: PayloadU16::new(rnd[2..].to_vec()),
+                payload: PayloadU16::new(payload),
+            }));
+            cx.data.ech_status = EchStatus::Grease;
+            input.prev_ech_ext = exts.encrypted_client_hello.clone();
+        }
+        exts.shuffle_all = true;
+        exts.contiguous_extensions.clear();
+    }
 
     let mut cipher_suites: Vec<_> = config
         .provider

@@ -11,6 +11,7 @@ use super::res::{Res, Shared};
 pub(super) const EVENT_FUEL: u64 = 50_000_000;
 const INIT_FUEL: u64 = 300_000_000;
 pub(super) const IDLE: Duration = Duration::from_secs(60);
+const ABANDONED: Duration = Duration::from_secs(1);
 
 pub(super) struct Host {
     pub ctx: Rc<Ctx>,
@@ -130,6 +131,7 @@ impl Instance {
         if self.shared.dead.replace(true) {
             return;
         }
+        super::live::withdraw(self.shared.live.get());
         let all = self.shared.table.borrow_mut().drain();
         for r in all {
             match &r {
@@ -171,13 +173,14 @@ pub(super) async fn drive(inst: Rc<Instance>) {
         if inst.dead() {
             return;
         }
-        let idle = inst.shared.apps.get() == 0 && !inst.ctx.perms.keepalive;
+        let abandoned = inst.shared.owners.get() == 0;
+        let idle = inst.shared.apps.get() == 0 && (abandoned || !inst.ctx.perms.keepalive);
         if idle {
             since.get_or_insert_with(tokio::time::Instant::now);
         } else {
             since = None;
         }
-        let deadline = since.map(|t| t + IDLE);
+        let deadline = since.map(|t| t + if abandoned { ABANDONED } else { IDLE });
         tokio::select! {
             _ = inst.shared.wake.notified() => {}
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {

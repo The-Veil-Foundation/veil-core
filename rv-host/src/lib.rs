@@ -1,3 +1,9 @@
+#[cfg(unix)]
+pub mod app;
+pub mod journal;
+pub mod options;
+pub mod proxy;
+
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -29,16 +35,7 @@ pub fn local_first(engine: &Engine, target: rv_core::engine::DnsTarget, system: 
     if !matches!(hops.first(), Some((DnsHop::Stream(_), _))) {
         return DnsTarget::Servers(hops);
     }
-    let ctx = rv_rules::RouteCtx {
-        domain: Some(name),
-        ip: None,
-        port: 443,
-        source_port: None,
-        network: rv_rules::Network::Tcp,
-        protocol: None,
-        inbound_tag: None,
-        process: None,
-    };
+    let ctx = rv_rules::RouteCtx::new(Some(name), None, 443, rv_rules::Network::Tcp);
     if !matches!(engine.route(&ctx), Out::Direct) {
         return DnsTarget::Servers(hops);
     }
@@ -187,9 +184,7 @@ fn udp_dns(engine: Rc<Engine>, upstream: usize, server: SocketAddr, failed: impl
                 {
                     reply = full;
                 }
-                let mut frame = (reply.len() as u16).to_be_bytes().to_vec();
-                frame.extend_from_slice(&reply);
-                if wr.write_all(&frame).await.is_err() {
+                if wr.write_all(&rv_net::dns_frame(&reply)).await.is_err() {
                     return;
                 }
             }
@@ -207,18 +202,9 @@ fn udp_dns(engine: Rc<Engine>, upstream: usize, server: SocketAddr, failed: impl
 }
 
 async fn tcp_exchange(engine: &Engine, upstream: usize, query: &[u8]) -> Option<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut s = engine.dns_stream(upstream).await.ok()?;
-        let mut frame = (query.len() as u16).to_be_bytes().to_vec();
-        frame.extend_from_slice(query);
-        s.write_all(&frame).await.ok()?;
-        s.flush().await.ok()?;
-        let mut len = [0u8; 2];
-        s.read_exact(&mut len).await.ok()?;
-        let mut r = vec![0u8; u16::from_be_bytes(len) as usize];
-        s.read_exact(&mut r).await.ok()?;
-        Some(r)
+        rv_net::dns_tcp(&mut s, query).await.ok()
     })
     .await
     .ok()
@@ -288,6 +274,10 @@ impl Handler for EngineHandler {
                 }
             }
         })
+    }
+
+    fn forwarded(&self, tcp: bool, src: SocketAddr) {
+        self.current().forwarded(tcp, src);
     }
 
     fn dns_stream(&self, upstream: usize) -> LocalBoxFuture<std::io::Result<BoxStream>> {
@@ -439,9 +429,7 @@ mod tests {
                 assert_eq!(h.dns_label(0), "1.1.1.1:53");
                 let mut s = h.dns_stream(0).await.expect("the UDP stream opens without dialing");
                 let q = query_for("a.example", TYPE_A);
-                let mut frame = (q.len() as u16).to_be_bytes().to_vec();
-                frame.extend_from_slice(&q);
-                s.write_all(&frame).await.unwrap();
+                s.write_all(&rv_net::dns_frame(&q)).await.unwrap();
                 let mut b = [0u8; 2];
                 assert!(s.read_exact(&mut b).await.is_err(), "no proxy: the stream ends without an answer");
                 tokio::task::yield_now().await;

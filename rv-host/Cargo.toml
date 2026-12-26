@@ -5,16 +5,20 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-rv-core = { path = "../rv-core" }
+base64 = "0.23.1"
+log = "0.4.34"
+rv-config = { path = "../rv-config" }
+rv-core = { path = "../rv-core", default-features = false }
 rv-stats = { path = "../rv-stats" }
+rv-net = { path = "../rv-net" }
 rv-rules = { path = "../rv-rules" }
+serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 tracing = "0.1.44"
 
 rv-tun = { path = "../rv-tun" }
 
 [dev-dependencies]
-rv-config = { path = "../rv-config" }
 tokio = { version = "1.53.1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -61,26 +61,10 @@ pub fn encode_request_header(req: &Request, out: &mut Vec<u8>) -> io::Result<()>
     }
     out.push(req.command as u8);
     if req.command != Command::Mux {
-        out.extend_from_slice(&req.port.to_be_bytes());
-        match &req.address {
-            Address::Ipv4(a) => {
-                out.push(1);
-                out.extend_from_slice(a);
-            }
-            Address::Domain(d) => {
-                let d = d.as_bytes();
-                if d.is_empty() || d.len() > 255 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless: bad domain length"));
-                }
-                out.push(2);
-                out.push(d.len() as u8);
-                out.extend_from_slice(d);
-            }
-            Address::Ipv6(a) => {
-                out.push(3);
-                out.extend_from_slice(a);
-            }
+        if matches!(&req.address, Address::Domain(d) if d.is_empty() || d.len() > 255) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless: bad domain length"));
         }
+        xudp::put_addr(out, &req.address, req.port);
     }
     Ok(())
 }

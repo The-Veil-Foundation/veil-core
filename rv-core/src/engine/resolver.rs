@@ -76,7 +76,7 @@ impl Engine {
         if name != "ts.net" && !name.ends_with(".ts.net") {
             return None;
         }
-        let ctx = dns_ctx(&name);
+        let ctx = RouteCtx::new(Some(&name), None, 443, Network::Tcp);
         let Decision::Outbound(tag) = self.user_router.route(&ctx) else { return None };
         self.dns.iter().position(|s| s.outbound.as_deref() == Some(tag.as_str()))
     }
@@ -140,12 +140,12 @@ impl Engine {
         if !self.fake_all {
             return false;
         }
-        let ctx = dns_ctx(name);
+        let ctx = RouteCtx::new(Some(name), None, 443, Network::Tcp);
         matches!(self.route(&ctx), Out::Proxy(_))
     }
 
     fn goes_direct(&self, name: &str) -> bool {
-        let ctx = dns_ctx(name);
+        let ctx = RouteCtx::new(Some(name), None, 443, Network::Tcp);
         matches!(self.route(&ctx), Out::Direct)
     }
 
@@ -425,16 +425,8 @@ impl Engine {
         }
         let (host, port) = s.up.endpoint();
         let ip = host.parse::<IpAddr>().ok();
-        let ctx = RouteCtx {
-            domain: ip.is_none().then_some(host.as_str()),
-            ip,
-            port,
-            source_port: None,
-            network: if matches!(s.up, Upstream::Udp(_)) { Network::Udp } else { Network::Tcp },
-            protocol: None,
-            inbound_tag: None,
-            process: None,
-        };
+        let network = if matches!(s.up, Upstream::Udp(_)) { Network::Udp } else { Network::Tcp };
+        let ctx = RouteCtx::new(ip.is_none().then_some(host.as_str()), ip, port, network);
         self.route(&ctx)
     }
 
@@ -468,7 +460,11 @@ impl Engine {
                     }
                     Err(_) => Address::Domain(host.clone()),
                 };
-                self.dial(&p, dest, port, None).await.map_err(io::Error::other)?
+                self.dial(&p, dest, port, None).await.map_err(|e| match e {
+                    e if dial_held(&e) => io::Error::new(io::ErrorKind::ResourceBusy, e),
+                    Error::Io(e) => e,
+                    e => io::Error::other(e),
+                })?
             }
             Out::Direct => Box::new(rv_net::dial_tcp(&host, port, &self.direct_dial).await?),
             Out::Block => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "dns: route blocked")),
@@ -484,15 +480,7 @@ impl Engine {
         let timeout = self.dns[i].timeout;
         tokio::time::timeout(timeout, async {
             let mut s = self.dns_stream(i).await?;
-            let mut frame = (query.len() as u16).to_be_bytes().to_vec();
-            frame.extend_from_slice(query);
-            s.write_all(&frame).await?;
-            s.flush().await?;
-            let mut len = [0u8; 2];
-            s.read_exact(&mut len).await?;
-            let mut r = vec![0u8; u16::from_be_bytes(len) as usize];
-            s.read_exact(&mut r).await?;
-            io::Result::Ok(r)
+            rv_net::dns_tcp(&mut s, query).await
         })
         .await
         .ok()
@@ -507,7 +495,12 @@ impl Engine {
         sock.connect(server).await.ok()?;
         sock.send(msg).await.ok()?;
         let mut buf = vec![0u8; 4096];
-        let n = sock.recv(&mut buf).await.ok()?;
+        let n = loop {
+            let n = sock.recv(&mut buf).await.ok()?;
+            if buf[..n].get(..2) == msg.get(..2) {
+                break n;
+            }
+        };
         buf.truncate(n);
         if buf.len() > 2
             && buf[2] & 0x02 != 0
@@ -520,13 +513,6 @@ impl Engine {
 
     async fn dns_direct_tcp(&self, server: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
         let mut s = rv_net::dial_tcp_resolved(vec![server.ip()], server.port(), &self.direct_dial).await.ok()?;
-        let mut frame = (msg.len() as u16).to_be_bytes().to_vec();
-        frame.extend_from_slice(msg);
-        s.write_all(&frame).await.ok()?;
-        let mut len = [0u8; 2];
-        s.read_exact(&mut len).await.ok()?;
-        let mut r = vec![0u8; u16::from_be_bytes(len) as usize];
-        s.read_exact(&mut r).await.ok()?;
-        Some(r)
+        rv_net::dns_tcp(&mut s, msg).await.ok()
     }
 }

@@ -57,14 +57,10 @@ pub(super) struct Recv {
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
 
-    /// Когда возвращать окно приёма.
     refresh: WindowRefresh,
 
-    /// Окно соединения возвращается по приёму данных, как в grpc-go (`WindowRefresh::Quarter`).
     on_receipt: bool,
 
-    /// WINDOW_UPDATE соединения, уже засчитанные в окно, но ещё не отправленные. grpc-go ставит
-    /// их в очередь по одному на каждый кадр DATA, перешагнувший порог, и при росте окна.
     queued_conn_updates: Vec<WindowSize>,
 }
 
@@ -474,17 +470,12 @@ impl Recv {
         }
     }
 
-    /// Возвращает окно соединения за данные, которые прочитал или бросил пользователь. Если окно
-    /// возвращается по приёму (`on_receipt`), оно уже возвращено в `recv_data`.
     pub fn release_read_connection_capacity(&mut self, capacity: WindowSize, task: &mut Option<Waker>) {
         if !self.on_receipt {
             self.release_connection_capacity(capacity, task);
         }
     }
 
-    /// Окно соединения за принятый кадр DATA, как `trInFlow.onData` в grpc-go: WINDOW_UPDATE на
-    /// всё невозвращённое ставится в очередь сразу, как только перешагнут порог в четверть окна,
-    /// а не одним кадром за все кадры, разобранные за проход.
     fn connection_receipt(&mut self, sz: WindowSize) {
         self.release_connection_capacity(sz, &mut None);
         if let Some(incr) = self.flow.unclaimed_capacity(self.refresh) {
@@ -498,8 +489,6 @@ impl Recv {
         }
     }
 
-    /// Вернуть всё накопленное окно соединения перед следующим PING (grpc-go `t.fc.reset()` перед
-    /// BDP-пингом).
     pub fn flush_connection_window(&mut self, task: &mut Option<Waker>) {
         if let Some(incr) = self.flow.unclaimed() {
             self.queue_connection_update(incr);
@@ -509,8 +498,6 @@ impl Recv {
         }
     }
 
-    /// Окно соединения растёт до `target`, и серверу сразу уходит ровно прирост, как
-    /// `t.fc.newLimit(n)` в grpc-go: невозвращённое за принятые данные ждёт своего порога.
     pub fn widen_connection_window(&mut self, target: WindowSize, task: &mut Option<Waker>) -> Result<(), Reason> {
         let current = self.flow.available().add(self.in_flight_data)?.checked_size();
         if target <= current {
@@ -529,7 +516,6 @@ impl Recv {
         !self.queued_conn_updates.is_empty()
     }
 
-    /// Отправить WINDOW_UPDATE соединения из очереди, каждый своим кадром.
     pub fn send_queued_connection_updates<T, B>(
         &mut self,
         dst: &mut Codec<T, Prioritized<B>>,

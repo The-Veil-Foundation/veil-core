@@ -1,6 +1,3 @@
-#[cfg(target_os = "android")]
-#[path = "../../rv-desktop/src/geodat.rs"]
-mod geodat;
 mod journal;
 mod sharing;
 
@@ -20,17 +17,9 @@ fn log_settings<'a>(debug: bool, level: &str, dir: &'a str) -> (log::LevelFilter
 }
 
 fn load_geo(dir: &str, profile: &str, user_rules: &str) -> rv_core::geo::GeoData {
-    let dir = std::path::Path::new(dir);
-    #[cfg(target_os = "android")]
-    return geodat::load_dat_dir(dir, user_rules, profile);
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (profile, user_rules);
-        rv_core::geo::load_dir(dir)
-    }
+    rv_core::geodat::load_dat_dir(std::path::Path::new(dir), user_rules, profile)
 }
-#[path = "../../rv-desktop/src/proxy.rs"]
-mod proxy;
+use rv_host::proxy;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -245,10 +234,9 @@ fn start_inner(
             drop(geo);
             drop(profile_owned);
             drop(opts);
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
+            let mut rt_builder = tokio::runtime::Builder::new_current_thread();
+            rv_net::pace::attach(rt_builder.enable_all());
+            let rt = match rt_builder.build() {
                 Ok(rt) => rt,
                 Err(e) => {
                     let _ = ready_tx.send(Err(format!("runtime: {e}")));
@@ -433,7 +421,11 @@ fn call_service(vm: &jni::JavaVM, svc: &jni::objects::GlobalRef, name: &str, sig
 fn make_failing(env: &mut JNIEnv, service: &JObject) -> Result<rv_core::engine::Failing, String> {
     let vm = env.get_java_vm().map_err(|e| e.to_string())?;
     let svc = env.new_global_ref(service).map_err(|e| e.to_string())?;
-    Ok(Arc::new(move || call_service(&vm, &svc, "onServerFailing", "()V", &[])))
+    Ok(Arc::new(move |failing| {
+        if failing {
+            call_service(&vm, &svc, "onServerFailing", "()V", &[]);
+        }
+    }))
 }
 
 fn make_keepalive(env: &mut JNIEnv, service: &JObject) -> Result<Arc<dyn Fn(bool) + Send + Sync>, String> {
@@ -623,7 +615,8 @@ fn services(env: &mut JNIEnv, service: &JObject, config: &str, remarks: &str, ti
     let protect = if service.is_null() { None } else { Some(make_protect(env, service)?) };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let timeout = std::time::Duration::from_millis(if timeout_ms > 0 { timeout_ms as u64 } else { 10000 });
-    let res = rt.block_on(rv_core::services::services(&profile, protect, timeout));
+    let services = rv_core::services::Service::list(&tune_json);
+    let res = rt.block_on(rv_core::services::services(&profile, protect, timeout, &services));
     rt.shutdown_background();
     let map: serde_json::Map<String, serde_json::Value> =
         res.into_iter().map(|(k, a)| (k.to_string(), serde_json::json!(a.name()))).collect();
@@ -903,6 +896,7 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_start<'l>(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_yzewe_rynet_core_Native_setQuiet(_env: JNIEnv, _cls: JClass, quiet: jni::sys::jboolean) {
     let quiet = quiet != 0;
+    rv_net::pace::set_quiet(quiet);
     if rv_core::engine::set_quiet(quiet) && !quiet {
         journal::wake_sampler();
     }

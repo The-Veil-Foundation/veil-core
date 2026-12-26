@@ -22,10 +22,11 @@ fn is_directive(line: &str) -> bool {
 fn decode_body(body: &str) -> String {
     let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     if !compact.contains("://")
-        && let Some(t) = b64(&compact).and_then(|b| String::from_utf8(b).ok())
+        && let Some(b) = b64(&compact)
+        && let t = String::from_utf8_lossy(&b)
         && t.contains("://")
     {
-        return t;
+        return t.into_owned();
     }
     body.to_string()
 }
@@ -40,7 +41,11 @@ pub(crate) fn b64(s: &str) -> Option<Vec<u8>> {
         .or_else(|| URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok())
 }
 
-pub(crate) fn percent_decode(s: &str) -> String {
+pub fn b64_text(s: &str) -> Option<String> {
+    b64(s).and_then(|b| String::from_utf8(b).ok())
+}
+
+pub fn percent_decode(s: &str) -> String {
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -131,7 +136,7 @@ fn split_link(line: &str) -> Option<Link> {
         .collect();
     let fragment = fragment.map(percent_decode).unwrap_or_default();
     let (name, description) = match fragment.split_once("?serverDescription=") {
-        Some((n, d)) => (n.trim().to_string(), b64(d).and_then(|b| String::from_utf8(b).ok())),
+        Some((n, d)) => (n.trim().to_string(), b64_text(d)),
         None => (fragment.trim().to_string(), None),
     };
     Some(Link { scheme: scheme.to_ascii_lowercase(), user, host, port, bad_port, ports, query, name, description })
@@ -197,7 +202,7 @@ fn parse_link(line: &str) -> Option<Value> {
         let (body, name) = b.split_once('#').map_or((b, None), |(a, n)| (a, Some(n)));
         let (body, query) = body.split_once('?').map_or((body, None), |(a, q)| (a, Some(q)));
         if !body.contains('@')
-            && let Some(dec) = b64(body.trim_end_matches('/')).and_then(|d| String::from_utf8(d).ok())
+            && let Some(dec) = b64_text(body.trim_end_matches('/'))
             && let Some((userinfo, hostport)) = dec.rsplit_once('@')
         {
             use base64::Engine;
@@ -298,7 +303,7 @@ fn parse_link(line: &str) -> Option<Value> {
             if let Some((raw_user, _)) = authority.rsplit_once('@') {
                 let decoded;
                 let raw_user = if !raw_user.contains(':') && l.scheme.starts_with("socks") {
-                    decoded = b64(raw_user).and_then(|d| String::from_utf8(d).ok()).filter(|s| s.contains(':'));
+                    decoded = b64_text(raw_user).filter(|s| s.contains(':'));
                     decoded.as_deref().unwrap_or(raw_user)
                 } else {
                     raw_user
@@ -411,6 +416,9 @@ fn stream_with_default_security(l: &Link, default_security: &str) -> Value {
             if let Some(n) = l.get("vcn") {
                 t["verifyPeerCertByName"] = json!(n);
             }
+            if let Some(e) = l.get("ech") {
+                t["echConfigList"] = json!(e);
+            }
             s.insert("security".into(), json!("tls"));
             s.insert("tlsSettings".into(), t);
         }
@@ -469,7 +477,7 @@ fn hysteria2(l: &Link) -> Value {
     if let Some(p) = l.get("pinSHA256").or(l.get("pcs")) {
         stream["tlsSettings"]["pinnedPeerCertSha256"] = json!(p);
     }
-    let mut fm = Map::new();
+    let mut fm: Map<String, Value> = l.get("fm").and_then(|f| serde_json::from_str(f).ok()).unwrap_or_default();
     if let Some(obfs) = l.get("obfs").filter(|o| !o.is_empty() && *o != "none") {
         let password = l.get("obfs-password").unwrap_or("");
         let mask = if obfs.eq_ignore_ascii_case("gecko") {
@@ -478,7 +486,7 @@ fn hysteria2(l: &Link) -> Value {
         } else {
             json!({ "type": obfs, "settings": { "password": password } })
         };
-        fm.insert("udp".into(), json!([mask]));
+        fm.entry("udp").or_insert_with(|| json!([mask]));
     }
     let hop = l.get("mport").map(str::to_string).or_else(|| l.ports.contains([',', '-']).then(|| l.ports.clone()));
     if let Some(ports) = hop {
@@ -486,7 +494,10 @@ fn hysteria2(l: &Link) -> Value {
         if let Some(i) = l.get("mportHopInt").or(l.get("hopInterval")).or(l.get("hop_interval")) {
             h["interval"] = json!(i.trim_end_matches('s'));
         }
-        fm.insert("quicParams".into(), json!({ "udpHop": h }));
+        match fm.get_mut("quicParams").and_then(Value::as_object_mut) {
+            Some(q) => _ = q.insert("udpHop".into(), h),
+            None => _ = fm.insert("quicParams".into(), json!({ "udpHop": h })),
+        }
     }
     if !fm.is_empty() {
         stream["finalmask"] = Value::Object(fm);
@@ -502,13 +513,13 @@ fn hysteria2(l: &Link) -> Value {
 fn shadowsocks(l: &Link) -> Option<Value> {
     let (method, password, host, port) = if l.host.is_empty() || l.user.is_empty() {
         let enc = if l.user.is_empty() { &l.host } else { &l.user };
-        let dec = String::from_utf8(b64(enc)?).ok()?;
+        let dec = b64_text(enc)?;
         let (mp, hp) = dec.rsplit_once('@')?;
         let (m, p) = mp.split_once(':')?;
         let (h, port) = hp.rsplit_once(':')?;
         (m.to_string(), p.to_string(), h.to_string(), port.parse::<u16>().map_or_else(|_| json!(port), |p| json!(p)))
     } else {
-        let userinfo = match b64(&l.user).and_then(|b| String::from_utf8(b).ok()) {
+        let userinfo = match b64_text(&l.user) {
             Some(u) if u.contains(':') => u,
             _ => l.user.clone(),
         };
@@ -524,19 +535,9 @@ fn shadowsocks(l: &Link) -> Option<Value> {
         let mut parts = plugin.split(';').map(str::trim);
         let name = parts.next().unwrap_or("");
         let opts: Vec<(&str, &str)> = parts.map(|p| p.split_once('=').unwrap_or((p, ""))).collect();
-        let opt = |k: &str| opts.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
-        match name {
-            "v2ray-plugin" | "xray-plugin" if opt("mode").is_none_or(|m| m == "websocket") => {
-                let host = opt("host").filter(|h| !h.is_empty()).unwrap_or(&host);
-                let mut s = json!({ "network": "ws", "wsSettings": { "path": opt("path").unwrap_or("/"), "host": host } });
-                if opt("tls").is_some() {
-                    s["security"] = json!("tls");
-                    s["tlsSettings"] = json!({ "serverName": host });
-                }
-                ob["streamSettings"] = s;
-            }
-            "" => {}
-            other => ob["streamSettings"] = crate::singbox::plugin_stream(other, &opts),
+        let ws = if matches!(name, "v2ray-plugin" | "xray-plugin") { crate::singbox::v2ray_plugin(&opts, &host) } else { None };
+        if !name.is_empty() {
+            ob["streamSettings"] = ws.unwrap_or_else(|| crate::singbox::plugin_stream(name, &opts));
         }
     }
     Some(ob)
@@ -579,6 +580,7 @@ fn vmess(b: &str) -> Value {
     q("insecure", f("insecure"));
     q("pcs", f("pcs"));
     q("vcn", f("vcn"));
+    q("fm", f("fm"));
     q("extra", v.get("extra").map(|x| x.as_str().map(str::to_owned).unwrap_or_else(|| x.to_string())).unwrap_or_default());
     match net.as_str() {
         "grpc" => {
@@ -671,6 +673,23 @@ mod tests {
         assert_eq!(hy["streamSettings"]["tlsSettings"]["serverName"], "www.bing.com");
         assert_eq!(hy["streamSettings"]["finalmask"]["udp"][0]["settings"]["password"], "pw");
         assert_eq!(hy["streamSettings"]["finalmask"]["quicParams"]["udpHop"]["ports"], "20000-30000");
+    }
+
+    #[test]
+    fn hysteria_masks_from_the_link_keep_their_parameters() {
+        let fm = json!({"udp": [{"type": "header-custom", "settings": {"client": [{"rand": 4}]}}], "quicParams": {"congestion": "bbr"}});
+        let fm = fm.to_string().bytes().map(|b| format!("%{b:02x}")).collect::<String>();
+        let p = &parse(&format!("hysteria2://a@h.example:443?obfs=salamander&obfs-password=pass&mport=2000-3000&fm={fm}#H"))[0];
+        let fm = &p["outbounds"][0]["streamSettings"]["finalmask"];
+        assert_eq!(fm["udp"], json!([{"type": "header-custom", "settings": {"client": [{"rand": 4}]}}]));
+        assert_eq!(fm["quicParams"], json!({"congestion": "bbr", "udpHop": {"ports": "2000-3000"}}));
+    }
+
+    #[test]
+    fn a_broken_byte_in_a_base64_body_costs_one_name_not_the_subscription() {
+        let body = base64::engine::general_purpose::STANDARD.encode(b"trojan://pw@a.example:443#A\xff\ntrojan://pw@b.example:443#B\n");
+        let ps = crate::parse_subscription(&body).unwrap();
+        assert_eq!(ps.iter().map(|p| p.remarks.as_str()).collect::<Vec<_>>(), ["A\u{fffd}", "B"]);
     }
 
     #[test]

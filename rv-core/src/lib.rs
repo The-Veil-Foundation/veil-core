@@ -1,9 +1,11 @@
 mod balance;
+pub mod cover;
 pub mod describe;
 pub mod dns;
 pub mod engine;
 pub mod explain;
 pub mod geo;
+pub mod geodat;
 pub mod happ;
 pub mod lang;
 pub mod link;
@@ -23,6 +25,7 @@ pub mod services;
 pub mod speedtest;
 mod stage;
 pub mod transport;
+pub mod traffic;
 pub mod tune;
 
 pub use outbound::Proxy;
@@ -87,6 +90,19 @@ pub(crate) fn udp_touch(last: &mut tokio::time::Instant, idle: std::pin::Pin<&mu
         idle.reset(now + limit);
     }
     *last = now;
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn udp_expired(last: tokio::time::Instant, idle: std::pin::Pin<&mut tokio::time::Sleep>, limit: Duration) -> bool {
+    let deadline = last + limit;
+    let expired = tokio::time::Instant::now() >= deadline;
+    if !expired {
+        idle.reset(deadline);
+    }
+    expired
 }
 
 pub(crate) async fn udp_write<S: tokio::io::AsyncWrite + Unpin + ?Sized>(s: &mut S, data: &[u8]) -> std::io::Result<()> {

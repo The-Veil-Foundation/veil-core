@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use super::instance::{Instance, drive};
 use super::res::{AppConn, AppStream, AppUdp, Res, encode_target};
-use super::{Ctx, Kind, Plugin};
+use super::{Ctx, Kind, Plugin, live};
 use crate::{BoxStream, Error};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -22,10 +22,25 @@ pub struct PluginOutbound {
     ctx: Rc<Ctx>,
     inst: RefCell<Weak<Instance>>,
     failed: RefCell<Option<(std::time::Instant, String)>>,
+    key: Option<live::Key>,
+    owner: Option<u64>,
+}
+
+impl Drop for PluginOutbound {
+    fn drop(&mut self) {
+        if let Some(i) = self.inst.borrow().upgrade() {
+            i.shared.owners.set(i.shared.owners.get().saturating_sub(1));
+            i.shared.wake.notify_one();
+        }
+    }
 }
 
 fn other(e: impl Into<String>) -> Error {
     Error::Io(io::Error::other(e.into()))
+}
+
+fn address(host: String) -> Address {
+    host.parse().map_or_else(|_| Address::Domain(host), Address::from_ip)
 }
 
 impl PluginOutbound {
@@ -65,6 +80,7 @@ impl PluginOutbound {
             }
             _ => None,
         };
+        let key = live::key(&plugin, profile, ob, &Value::Object(norm.clone()));
         let s = json!({
             "protocol": protocol,
             "tag": ob.tag,
@@ -90,6 +106,8 @@ impl PluginOutbound {
             }),
             inst: RefCell::new(Weak::new()),
             failed: RefCell::new(None),
+            key,
+            owner: live::owner(),
         })
     }
 
@@ -137,17 +155,14 @@ impl PluginOutbound {
             }),
             inst: RefCell::new(Weak::new()),
             failed: RefCell::new(None),
+            key: None,
+            owner: None,
         })
     }
 
     pub async fn open_stream(&self) -> Result<BoxStream, Error> {
         let (h, p) = self.ctx.server.clone().ok_or_else(|| other("transport without a server"))?;
-        let dest = match h.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(a)) => Address::Ipv4(a.octets()),
-            Ok(std::net::IpAddr::V6(a)) => Address::Ipv6(a.octets()),
-            Err(_) => Address::Domain(h),
-        };
-        self.open_conn(dest, p, conn::STREAM_TRANSPORT).await
+        self.open_conn(address(h), p, conn::STREAM_TRANSPORT).await
     }
 
     pub(super) fn open_dgram(&self) -> Result<DgramLink, Error> {
@@ -158,14 +173,7 @@ impl PluginOutbound {
             Ok(ip) => SocketAddr::new(ip, p),
             Err(_) => SocketAddr::from(([0, 0, 0, 0], p)),
         };
-        *u.target.borrow_mut() = encode_target(
-            &match h.parse::<std::net::IpAddr>() {
-                Ok(std::net::IpAddr::V4(a)) => Address::Ipv4(a.octets()),
-                Ok(std::net::IpAddr::V6(a)) => Address::Ipv6(a.octets()),
-                Err(_) => Address::Domain(h),
-            },
-            p,
-        );
+        *u.target.borrow_mut() = encode_target(&address(h), p);
         let id = inst.shared.table.borrow_mut().insert(Res::AppUdp(u.clone())).ok_or_else(|| other("plugin: too many sessions"))?;
         u.id.set(id);
         inst.shared.apps.set(inst.shared.apps.get() + 1);
@@ -179,9 +187,12 @@ impl PluginOutbound {
         &self.ctx.plugin
     }
 
-    fn instance(&self) -> Result<Rc<Instance>, Error> {
+    pub(super) fn instance(&self) -> Result<Rc<Instance>, Error> {
         if let Some(i) = self.inst.borrow().upgrade().filter(|i| !i.dead()) {
             return Ok(i);
+        }
+        if let Some(i) = self.key.as_ref().and_then(|k| live::find(k, self.owner)) {
+            return Ok(self.attach(i));
         }
         let p = &self.ctx.plugin;
         if !p.enabled() {
@@ -206,9 +217,11 @@ impl PluginOutbound {
         match Instance::start(self.ctx.clone(), true) {
             Ok(i) => {
                 tokio::task::spawn_local(drive(i.clone()));
-                *self.inst.borrow_mut() = Rc::downgrade(&i);
+                if let (Some(key), Some(owner)) = (self.key, self.owner) {
+                    live::publish(key, owner, &i);
+                }
                 self.failed.borrow_mut().take();
-                Ok(i)
+                Ok(self.attach(i))
             }
             Err(e) => {
                 let e = format!("{}: {e}", p.manifest.name);
@@ -219,9 +232,21 @@ impl PluginOutbound {
         }
     }
 
+    fn attach(&self, i: Rc<Instance>) -> Rc<Instance> {
+        i.shared.owners.set(i.shared.owners.get() + 1);
+        *self.inst.borrow_mut() = Rc::downgrade(&i);
+        i
+    }
+
     pub async fn connect(&self, dest: Address, port: u16) -> Result<BoxStream, Error> {
         if self.ctx.plugin.manifest.kind == Kind::Tunnel {
-            return super::tun::connect(self, dest, port).await;
+            if let (None, Some(key)) = (self.owner, &self.key)
+                && live::find(key, None).is_none()
+                && let Some(r) = live::connect(key, &dest, port).await
+            {
+                return r;
+            }
+            return super::tun::connect(self.instance()?, dest, port).await;
         }
         self.open_conn(dest, port, conn::TCP).await
     }
@@ -259,10 +284,6 @@ impl PluginOutbound {
         }
     }
 
-    pub(super) fn instance_for_tun(&self) -> Result<Rc<Instance>, Error> {
-        self.instance()
-    }
-
     pub async fn udp_session(
         &self,
         first: (SocketAddr, Vec<u8>),
@@ -270,7 +291,7 @@ impl PluginOutbound {
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
         if self.ctx.plugin.manifest.kind == Kind::Tunnel {
-            return super::tun::udp_session(self, first, rx, reply).await;
+            return super::tun::udp_session(self.instance()?, first, rx, reply).await;
         }
         let inst = self.instance()?;
         let u = AppUdp::new(&inst.shared);
@@ -319,11 +340,9 @@ impl PluginOutbound {
                     crate::udp_touch(&mut last, idle.as_mut(), crate::UDP_IDLE);
                 }
                 _ = &mut idle => {
-                    let deadline = last + crate::UDP_IDLE;
-                    if tokio::time::Instant::now() >= deadline {
+                    if crate::udp_expired(last, idle.as_mut(), crate::UDP_IDLE) {
                         return Ok(());
                     }
-                    idle.as_mut().reset(deadline);
                 }
             }
         }

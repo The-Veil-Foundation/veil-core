@@ -89,7 +89,6 @@ pub struct Iter {
 
 #[derive(Debug, PartialEq, Eq)]
 struct HeaderBlock {
-    /// Explicit transport profile, including for requests with a gRPC content type.
     grpc: bool,
     /// The decoded header fields
     fields: HeaderMap,

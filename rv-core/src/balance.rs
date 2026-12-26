@@ -13,6 +13,12 @@ impl Health {
     pub fn observe(&mut self, rtt: Option<Duration>) {
         self.record(rtt, false);
     }
+    pub fn observe_window(&mut self, rtt: Option<Duration>, window: usize) {
+        self.record(rtt, false);
+        let extra = self.samples.len().saturating_sub(window.max(1));
+        self.samples.drain(..extra);
+        self.alive = self.samples.iter().any(Option::is_some);
+    }
     pub fn transport(&mut self, rtt: Option<Duration>) {
         self.record(rtt, true);
     }
@@ -176,6 +182,27 @@ mod tests {
         let mut h = Health::default();
         h.observe(Some(Duration::from_millis(ms)));
         h
+    }
+    #[test]
+    fn a_burst_probe_failure_does_not_kill_a_node_while_the_window_has_an_answer() {
+        let ok = Some(Duration::from_millis(40));
+        let mut h = Health::default();
+        for r in [ok, None, None] {
+            h.observe_window(r, 3);
+            assert!(h.alive);
+        }
+        h.observe_window(None, 3);
+        assert!(!h.alive);
+        h.observe_window(ok, 3);
+        assert!(h.alive);
+        for _ in 0..2 {
+            h.observe_window(ok, 3);
+        }
+        assert_eq!(h.stats().2, 0.0);
+        h.transport(None);
+        assert!(!h.alive);
+        h.observe_window(ok, 3);
+        assert!(h.alive);
     }
     #[test]
     fn expected_past_usize_keeps_all_nodes() {

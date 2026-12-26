@@ -59,7 +59,7 @@ mod imp {
                 self.win_bytes = 0;
             }
             self.win_bytes += n;
-            if !self.on && self.win_bytes >= BULK {
+            if !self.on && self.win_bytes >= BULK && !crate::pace::active() {
                 self.set(s, true);
             }
         }
@@ -163,8 +163,9 @@ impl AsyncRead for Coalesced {
         let _ = before;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if me.st.on {
+            let paced = crate::pace::active();
             let sleep = me.st.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(imp::WAIT)));
-            if sleep.as_mut().poll(cx).is_ready() {
+            if paced || sleep.as_mut().poll(cx).is_ready() {
                 me.st.sleep = None;
                 match me.st.recv(&me.inner, buf) {
                     Some(Ok(_)) => return Poll::Ready(Ok(())),

@@ -53,14 +53,6 @@ impl VmessOutbound {
         Ok(Box::new(VmessStream::new(self.stream.open().await?, session, self.bare)?))
     }
 
-    pub async fn udp_session(
-        &self,
-        first: (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-        reply: &dyn Fn(SocketAddr, &[u8]),
-    ) -> Result<(), Error> {
-        self.udp_session_id(first, rx, reply, None).await
-    }
     pub(crate) async fn udp_session_id(
         &self,
         first: (SocketAddr, Vec<u8>),
@@ -183,24 +175,10 @@ impl Session {
         plain.extend_from_slice(&key);
         plain.extend([response, security.options(), (padding.len() as u8) << 4 | security.code(), 0, command as u8]);
         if command != Command::Mux {
-            plain.extend_from_slice(&port.to_be_bytes());
-            match dest {
-                Address::Ipv4(a) => {
-                    plain.push(1);
-                    plain.extend_from_slice(a);
-                }
-                Address::Ipv6(a) => {
-                    plain.push(3);
-                    plain.extend_from_slice(a);
-                }
-                Address::Domain(d) => {
-                    if d.is_empty() || d.len() > 255 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "vmess: bad domain length"));
-                    }
-                    plain.extend([2, d.len() as u8]);
-                    plain.extend_from_slice(d.as_bytes());
-                }
+            if matches!(dest, Address::Domain(d) if d.is_empty() || d.len() > 255) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "vmess: bad domain length"));
             }
+            rv_vless::xudp::put_addr(&mut plain, dest, port);
         }
         plain.extend_from_slice(padding);
         plain.extend_from_slice(&fnv(&plain).to_be_bytes());
@@ -409,13 +387,7 @@ impl VmessStream {
     }
 
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.sent < self.pending.len() {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.sent..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.sent += n;
-        }
+        ready!(rv_net::poll_write_all(&mut self.inner, cx, &self.pending, &mut self.sent))?;
         self.pending.clear();
         self.sent = 0;
         Poll::Ready(Ok(()))

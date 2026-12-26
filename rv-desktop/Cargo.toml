@@ -18,18 +18,26 @@ name = "veil-core"
 path = "src/veil_core.rs"
 
 [features]
+default = ["anytls", "tuic", "wireguard", "yggdrasil"]
+anytls = ["rv-core/anytls"]
+tuic = ["rv-core/tuic"]
+wireguard = ["rv-core/wireguard"]
+yggdrasil = ["rv-core/yggdrasil"]
 plugins = ["rv-core/plugins"]
+low-memory = ["rv-core/low-memory"]
 
 [dependencies]
 rv-config = { path = "../rv-config" }
-rv-core = { path = "../rv-core" }
+rv-core = { path = "../rv-core", default-features = false }
 rv-rules = { path = "../rv-rules" }
 rv-host = { path = "../rv-host" }
 rv-net = { path = "../rv-net" }
 rv-stats = { path = "../rv-stats" }
+rv-tray = { path = "../rv-tray" }
 libc = "0.2.189"
 ring = "0.17.14"
 ureq = "3"
+rqrr = { version = "0.11.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 base64 = "0.23.1"
@@ -43,8 +51,9 @@ rv-tun = { path = "../rv-tun" }
 tokio = { version = "1.53.1", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni = "0.3.6"
+rv-dbus = { path = "../rv-dbus" }
 
 [target.'cfg(windows)'.dependencies]
+rv-service = { path = "../rv-service" }
 wintun = "0.5.1"
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Rpc", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_System_Registry"]}
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Rpc", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Power", "Win32_System_Diagnostics_ToolHelp", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices"]}

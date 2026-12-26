@@ -20,15 +20,62 @@ fn raw_socket(socket: &Socket) -> RawFd {
 }
 use std::sync::Arc;
 use std::time::Duration;
-use std::{future::poll_fn, net::SocketAddr, pin::Pin, task::Poll};
+use std::{
+    future::poll_fn,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub mod bootstrap;
 mod coalesce;
 pub use coalesce::Coalesced;
 mod fragment;
+pub mod pace;
 pub use fragment::{FragmentConfig, FragmentStream};
+
+pub fn poll_write_all<W: AsyncWrite + Unpin + ?Sized>(
+    io: &mut W,
+    cx: &mut Context<'_>,
+    data: &[u8],
+    at: &mut usize,
+) -> Poll<io::Result<()>> {
+    while *at < data.len() {
+        let n = ready!(Pin::new(&mut *io).poll_write(cx, &data[*at..]))?;
+        if n == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        *at += n;
+    }
+    Poll::Ready(Ok(()))
+}
+
+pub fn dns_frame(msg: &[u8]) -> Vec<u8> {
+    let mut frame = (msg.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(msg);
+    frame
+}
+
+pub async fn dns_tcp<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, query: &[u8]) -> io::Result<Vec<u8>> {
+    io.write_all(&dns_frame(query)).await?;
+    io.flush().await?;
+    let mut len = [0u8; 2];
+    io.read_exact(&mut len).await?;
+    let mut reply = vec![0u8; u16::from_be_bytes(len) as usize];
+    io.read_exact(&mut reply).await?;
+    Ok(reply)
+}
+
+pub fn host_part(host: &str) -> String {
+    if host.contains(':') { format!("[{host}]") } else { host.to_string() }
+}
+
+pub fn authority(host: &str, port: u16, default: u16) -> String {
+    if port == default { host_part(host) } else { format!("{}:{port}", host_part(host)) }
+}
 
 pub type Protect = Arc<dyn Fn(RawFd) -> io::Result<()> + Send + Sync>;
 
@@ -64,14 +111,17 @@ static HOSTS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<St
 
 pub fn set_hosts(hosts: std::collections::HashMap<String, Vec<IpAddr>>) {
     let lock = HOSTS.get_or_init(Default::default);
+    LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *lock.write().unwrap() = hosts;
 }
 
 pub fn add_hosts(hosts: std::collections::HashMap<String, Vec<IpAddr>>) {
     let lock = HOSTS.get_or_init(Default::default);
+    let mut looked_up = LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
     for (h, ips) in hosts {
         if !ips.is_empty() {
+            looked_up.remove(&h);
             map.insert(h, ips);
         }
     }
@@ -129,6 +179,24 @@ impl Answers {
     }
 }
 
+static LOOKED_UP: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static LOOKUP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn lookup_epoch() -> u64 {
+    LOOKUP_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn forget_looked_up(host: Option<&str>) {
+    let mut names = LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner());
+    let gone = match host {
+        Some(h) => names.take(h).into_iter().collect(),
+        None => std::mem::take(&mut *names),
+    };
+    if let Some(hosts) = HOSTS.get().filter(|_| !gone.is_empty()) {
+        hosts.write().unwrap_or_else(|e| e.into_inner()).retain(|h, _| !gone.contains(h));
+    }
+}
+
 static SYSTEM_ANSWERS: std::sync::Mutex<Option<Answers>> = std::sync::Mutex::new(None);
 
 fn system_answers() -> std::sync::MutexGuard<'static, Option<Answers>> {
@@ -136,6 +204,8 @@ fn system_answers() -> std::sync::MutexGuard<'static, Option<Answers>> {
 }
 
 pub fn forget_lookups() {
+    LOOKUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    forget_looked_up(None);
     *system_answers() = None;
     bootstrap::forget();
 }
@@ -149,6 +219,7 @@ pub async fn resolve_protected(host: &str, protect: Option<&Protect>) -> io::Res
     {
         return Ok(ips);
     }
+    let epoch = lookup_epoch();
     let mode = bootstrap::mode();
     let auto = mode == bootstrap::Bootstrap::Auto;
     if (auto || mode == bootstrap::Bootstrap::System)
@@ -158,12 +229,15 @@ pub async fn resolve_protected(host: &str, protect: Option<&Protect>) -> io::Res
     }
     if mode != bootstrap::Bootstrap::System && !(auto && bootstrap::resting(std::time::Instant::now())) {
         let r = Box::pin(bootstrap::resolve(host, protect, mode)).await;
-        if auto {
+        if auto && epoch == lookup_epoch() {
             bootstrap::note(r.as_ref().map(|_| ()), std::time::Instant::now());
         }
         match r {
             Ok(ips) => {
-                add_hosts([(host.to_string(), ips.clone())].into());
+                if epoch == lookup_epoch() {
+                    add_hosts([(host.to_string(), ips.clone())].into());
+                    LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_string());
+                }
                 return Ok(ips);
             }
             Err(e) if !auto => return Err(e),
@@ -212,7 +286,9 @@ pub async fn resolve_protected(host: &str, protect: Option<&Protect>) -> io::Res
             Ok(_) => io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address")),
         });
     }
-    system_answers().get_or_insert_with(Answers::default).put(host, &out, std::time::Instant::now());
+    if epoch == lookup_epoch() {
+        system_answers().get_or_insert_with(Answers::default).put(host, &out, std::time::Instant::now());
+    }
     Ok(out)
 }
 
@@ -223,17 +299,13 @@ pub fn set_system_servers(servers: fn() -> Vec<IpAddr>) {
 }
 
 async fn udp_lookup(host: &str, protect: Option<&Protect>) -> io::Result<Vec<IpAddr>> {
-    use ring::rand::SecureRandom;
     let all = SYSTEM_SERVERS.get().map(|f| f()).unwrap_or_default();
     let v6 = !all.iter().any(IpAddr::is_ipv4);
     let servers: Vec<IpAddr> = all.into_iter().filter(|ip| ip.is_ipv6() == v6).take(3).collect();
     if servers.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no network DNS"));
     }
-    let mut id = [0; 2];
-    ring::rand::SystemRandom::new().fill(&mut id).map_err(|_| io::Error::other("DNS RNG"))?;
-    let id = u16::from_ne_bytes(id);
-    let q = dns_query(host, id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad DNS name"))?;
+    let (id, q) = bootstrap::packet(host, 1)?;
     let sock = udp_socket(v6, protect)?;
     for server in &servers {
         let _ = sock.send_to(&q, SocketAddr::new(*server, 53)).await;
@@ -354,7 +426,14 @@ impl Family {
 }
 
 pub async fn dial_tcp(host: &str, port: u16, opts: &DialOptions) -> io::Result<TcpStream> {
-    dial_tcp_resolved(resolve_protected(host, opts.protect.as_ref()).await?, port, opts).await
+    let r = dial_tcp_resolved(resolve_protected(host, opts.protect.as_ref()).await?, port, opts).await;
+    if r.is_err() {
+        forget_looked_up(Some(host));
+        if let Some(a) = system_answers().as_mut() {
+            a.0.remove(host);
+        }
+    }
+    r
 }
 
 pub async fn dial_tcp_resolved(ips: Vec<IpAddr>, port: u16, opts: &DialOptions) -> io::Result<TcpStream> {

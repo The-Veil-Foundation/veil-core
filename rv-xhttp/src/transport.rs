@@ -114,7 +114,7 @@ fn auto_gzip(req: &request::Request) -> bool {
         && crate::browser::get(&req.headers, "Range").is_none()
 }
 
-fn h2err(e: h2::Error) -> io::Error {
+pub fn h2err(e: h2::Error) -> io::Error {
     if e.is_io() {
         return e.into_io().unwrap();
     }
@@ -125,13 +125,6 @@ fn h2err(e: h2::Error) -> io::Error {
         return io::Error::new(io::ErrorKind::ConnectionReset, format!("stream reset by server ({r:?})"));
     }
     io::Error::other(e)
-}
-
-static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-const QUIET_PERIOD: Duration = Duration::from_secs(240);
-
-pub fn set_quiet(on: bool) {
-    QUIET.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +138,7 @@ pub async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     keepalive: Option<(Duration, Duration)>,
     busy: impl Fn() -> bool,
 ) -> Result<(), h2::Error> {
-    drive_observed(connection, keepalive, PingPayload::Random, busy, None, None, false).await
+    drive_observed(connection, keepalive, PingPayload::Random, busy, None, None).await
 }
 
 pub async fn drive_observed<T: AsyncRead + AsyncWrite + Unpin>(
@@ -155,7 +148,6 @@ pub async fn drive_observed<T: AsyncRead + AsyncWrite + Unpin>(
     busy: impl Fn() -> bool,
     activity: Option<crate::activity::Activity>,
     bdp: Option<Rc<crate::activity::Bdp>>,
-    stretch: bool,
 ) -> Result<(), h2::Error> {
     if keepalive.is_none() && bdp.is_none() {
         return connection.await;
@@ -167,8 +159,7 @@ pub async fn drive_observed<T: AsyncRead + AsyncWrite + Unpin>(
     let mut estimate = crate::activity::Estimator::default();
     let mut stale = false;
     'cycle: loop {
-        let quiet = stretch && QUIET.load(std::sync::atomic::Ordering::Relaxed);
-        let period = keepalive.map(|k| if quiet { k.0.max(QUIET_PERIOD) } else { k.0 }).unwrap_or(Duration::from_secs(86400));
+        let period = keepalive.map(|k| k.0).unwrap_or(Duration::from_secs(86400));
         let read_at = activity.as_ref().map(|a| a.last_read()).unwrap_or(last_cycle);
         let deadline = read_at.max(last_cycle) + period;
         let bdp_wakeup = async {
@@ -250,7 +241,11 @@ pub async fn drive_observed<T: AsyncRead + AsyncWrite + Unpin>(
         last_cycle = tokio::time::Instant::now();
         if measuring && let Some(b) = &bdp {
             let current = b.current();
-            let next = estimate.update(current, b.finish(), sent.elapsed());
+            let sample = b.finish();
+            if crate::activity::Estimator::limited(current, sample) {
+                rv_net::pace::hold();
+            }
+            let next = estimate.update(current, sample, sent.elapsed());
             if next > current {
                 connection.widen_receive_window(next);
                 connection.set_initial_window_size(next)?;
@@ -538,12 +533,10 @@ impl Transport {
                 n if n > 0 => n as u64,
                 _ => 0,
             };
-            let default_period = x.h_keep_alive_period == 0;
             let keepalive = (period > 0).then(|| (Duration::from_secs(period), Duration::from_secs(15)));
             tokio::task::spawn_local(async move {
                 let busy = move || weak.upgrade().is_some_and(|c| c.active.get() > 0);
-                if let Err(e) = drive_observed(connection, keepalive, PingPayload::Random, busy, Some(activity), None, default_period).await
-                {
+                if let Err(e) = drive_observed(connection, keepalive, PingPayload::Random, busy, Some(activity), None).await {
                     tracing::debug!("xhttp h2 connection: {e}");
                 }
                 dead.set(true);
@@ -783,7 +776,7 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct HttpStream {
     resp: Option<ResponseFuture>,
-    recv: Option<Body>,
+    recv: Option<Decoded<ReadBody>>,
     auto_gzip: bool,
     send: Option<SendBody>,
     _lease: Lease,
@@ -849,14 +842,23 @@ impl AsyncRead for H2Body {
         }
     }
 }
-enum Body {
-    Plain(ReadBody),
-    Gzip(Box<async_compression::tokio::bufread::GzipDecoder<tokio::io::BufReader<ReadBody>>>),
+enum Decoded<R> {
+    Plain(R),
+    Gzip(Box<async_compression::tokio::bufread::GzipDecoder<tokio::io::BufReader<R>>>),
 }
-impl AsyncRead for Body {
+impl<R: AsyncRead> Decoded<R> {
+    fn new(r: R, gzip: bool) -> Self {
+        if gzip {
+            Self::Gzip(Box::new(async_compression::tokio::bufread::GzipDecoder::new(tokio::io::BufReader::new(r))))
+        } else {
+            Self::Plain(r)
+        }
+    }
+}
+impl<R: AsyncRead + Unpin> AsyncRead for Decoded<R> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(body) => Pin::new(body.as_mut()).poll_read(cx, buf),
+            Self::Plain(body) => Pin::new(body).poll_read(cx, buf),
             Self::Gzip(body) => Pin::new(body.as_mut()).poll_read(cx, buf),
         }
     }
@@ -871,12 +873,7 @@ impl AsyncRead for HttpStream {
             }
             let gzip =
                 self.auto_gzip && response.headers().get("content-encoding").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
-            let body = response.into_body();
-            self.recv = Some(if gzip {
-                Body::Gzip(Box::new(async_compression::tokio::bufread::GzipDecoder::new(tokio::io::BufReader::new(body))))
-            } else {
-                Body::Plain(body)
-            });
+            self.recv = Some(Decoded::new(response.into_body(), gzip));
         }
         match &mut self.recv {
             Some(body) => Pin::new(body).poll_read(cx, buf),
@@ -1227,7 +1224,6 @@ mod tests {
                     || true,
                     Some(activity),
                     None,
-                    false,
                 ));
                 let (mut reader, mut writer) = tokio::io::split(peer);
                 let mut preface = [0; 24];
@@ -1267,58 +1263,6 @@ mod tests {
                 driver.abort();
             })
             .await;
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn quiet_screen_stretches_only_the_default_keepalive() {
-        use tokio::io::AsyncReadExt;
-        set_quiet(true);
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let (client, peer) = tokio::io::duplex(65536);
-                let (io, activity) = crate::activity::ActivityIo::new(client);
-                let (_send, conn) = h2::client::handshake(io).await.unwrap();
-                let driver = tokio::task::spawn_local(drive_observed(
-                    conn,
-                    Some((Duration::from_secs(45), Duration::from_secs(15))),
-                    PingPayload::Random,
-                    || true,
-                    Some(activity),
-                    None,
-                    true,
-                ));
-                let (mut reader, _writer) = tokio::io::split(peer);
-                let mut preface = [0; 24];
-                reader.read_exact(&mut preface).await.unwrap();
-                let first_ping = tokio::task::spawn_local(async move {
-                    loop {
-                        let mut h = [0; 9];
-                        reader.read_exact(&mut h).await.unwrap();
-                        let n = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
-                        let mut data = vec![0; n];
-                        reader.read_exact(&mut data).await.unwrap();
-                        if h[3] == 6 && h[4] == 0 {
-                            return;
-                        }
-                    }
-                });
-                for _ in 0..10 {
-                    tokio::task::yield_now().await;
-                }
-                tokio::time::advance(Duration::from_secs(230)).await;
-                for _ in 0..10 {
-                    tokio::task::yield_now().await;
-                }
-                assert!(!first_ping.is_finished(), "default keepalive pinged with the screen off before 4 minutes");
-                tokio::time::advance(Duration::from_secs(11)).await;
-                for _ in 0..10 {
-                    tokio::task::yield_now().await;
-                }
-                assert!(first_ping.is_finished(), "no PING after 4 minutes with the screen off");
-                driver.abort();
-            })
-            .await;
-        set_quiet(false);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1438,8 +1382,7 @@ mod tests {
                     let (busy, count, sampler) = (active.clone(), polls.clone(), bdp.clone());
                     let driver = tokio::task::spawn_local(async move {
                         let keepalive = (!measuring).then_some((Duration::from_secs(1), Duration::from_secs(5)));
-                        let mut f =
-                            Box::pin(drive_observed(conn, keepalive, PingPayload::Random, move || busy.get(), None, sampler, false));
+                        let mut f = Box::pin(drive_observed(conn, keepalive, PingPayload::Random, move || busy.get(), None, sampler));
                         std::future::poll_fn(|cx| {
                             count.set(count.get() + 1);
                             f.as_mut().poll(cx)

@@ -86,11 +86,12 @@ impl PacketBuilder {
 
         let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
 
-        let number = PacketNumber::for_quic_go(
-            exact_number,
-            space.largest_acked_packet,
-            conn.endpoint_config.quic_go_compat,
-        );
+        let number = if conn.endpoint_config.chrome_parrot && conn.side.is_client() {
+            let unit = if conn.chrome_last_padding >= 40 { conn.chrome_last_padding } else { u64::from(conn.path.current_mtu()) };
+            PacketNumber::for_chrome(exact_number, space.largest_acked_packet, conn.path.congestion.window() / unit.max(1))
+        } else {
+            PacketNumber::for_quic_go(exact_number, space.largest_acked_packet, conn.endpoint_config.quic_go_compat)
+        };
         let header = match space_id {
             SpaceId::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
@@ -244,7 +245,15 @@ impl PacketBuilder {
         let go_initial = self.space == SpaceId::Initial
             && conn.endpoint_config.quic_go_compat
             && conn.side.is_client();
-        if go_initial {
+        if conn.endpoint_config.chrome_parrot && conn.side.is_client() {
+            conn.chrome_last_padding = 0;
+        }
+        if go_initial && conn.endpoint_config.chrome_parrot {
+            let start = self.partial_encode.start + self.partial_encode.header_len;
+            let padding = self.min_size.saturating_sub(buffer.len());
+            conn.chrome_last_padding = padding as u64;
+            chrome_layout(buffer, start, padding, &mut conn.rng);
+        } else if go_initial {
             let start = self.partial_encode.start + self.partial_encode.header_len;
             let padding = self.min_size.saturating_sub(buffer.len());
             go_layout(buffer, start, padding, &mut conn.rng);
@@ -292,9 +301,6 @@ impl PacketBuilder {
     }
 }
 
-/// Кадры клиентского Initial в порядке quic-go (`packetPacker.appendPacketPayload`): ACK, затем
-/// весь PADDING, затем остальные кадры в случайном порядке. Полезная нагрузка — от `start` до
-/// конца `buffer`; к ней добавляется `padding` нулей. Непонятный кадр — нули просто в конец.
 fn go_layout(buffer: &mut Vec<u8>, start: usize, padding: usize, rng: &mut impl rand::Rng) {
     let Some((ack, zeros, mut frames)) = initial_frames(&buffer[start..]) else {
         buffer.resize(buffer.len() + padding, 0);
@@ -316,8 +322,113 @@ fn go_layout(buffer: &mut Vec<u8>, start: usize, padding: usize, rng: &mut impl 
     buffer.extend_from_slice(&out);
 }
 
-/// Границы кадров Initial: ACK, число байт PADDING и прочие кадры (PING, CRYPTO,
-/// CONNECTION_CLOSE). `None` — встретился другой кадр или запись обрезана.
+fn crypto_header_len(offset: u64, len: u64) -> usize {
+    let size = |v: u64| crate::VarInt::from_u64(v).map_or(8, |v| v.size());
+    1 + size(offset) + size(len)
+}
+
+enum ChromeItem {
+    Raw(std::ops::Range<usize>),
+    Crypto(u64, std::ops::Range<usize>),
+    Ping,
+    Padding(usize),
+}
+
+fn chrome_layout(buffer: &mut Vec<u8>, start: usize, padding: usize, rng: &mut impl rand::Rng) {
+    use crate::coding::{BufExt, BufMutExt};
+    let Some((ack, zeros, frames)) = initial_frames(&buffer[start..]) else {
+        buffer.resize(buffer.len() + padding, 0);
+        return;
+    };
+    let payload = buffer[start..].to_vec();
+    let mut crypto = Vec::new();
+    let mut others = Vec::new();
+    for r in frames {
+        if payload[r.start] == 0x06 {
+            let mut c = std::io::Cursor::new(&payload[r.clone()]);
+            let _ = c.get_var();
+            let offset = c.get_var().unwrap_or(0);
+            let _ = c.get_var();
+            let at = r.start + c.position() as usize;
+            crypto.push((offset, at..r.end));
+        } else {
+            others.push(r);
+        }
+    }
+    let mut budget = padding + zeros;
+    if budget == 0 || crypto.is_empty() {
+        go_layout(buffer, start, padding, rng);
+        return;
+    }
+    let lo = crypto.iter().map(|c| c.0).min().unwrap_or(0);
+    let hi = crypto.iter().map(|c| c.0 + c.1.len() as u64).max().unwrap_or(0);
+    let max_overhead = crypto_header_len(hi, hi - lo);
+    for _ in 0..rng.random_range(2..=10) {
+        if budget < max_overhead {
+            break;
+        }
+        let idx = rng.random_range(0..crypto.len() + others.len());
+        if idx >= crypto.len() {
+            continue;
+        }
+        let (offset, r) = crypto[idx].clone();
+        if r.len() <= 1 {
+            continue;
+        }
+        let cut = 1 + rng.random_range(0..r.len() - 1);
+        let (a, b) = ((offset, r.start..r.start + cut), (offset + cut as u64, r.start + cut..r.end));
+        budget = budget + crypto_header_len(offset, r.len() as u64)
+            - crypto_header_len(a.0, a.1.len() as u64)
+            - crypto_header_len(b.0, b.1.len() as u64);
+        crypto[idx] = a;
+        crypto.push(b);
+    }
+    let mut items: Vec<ChromeItem> = crypto.into_iter().map(|(o, r)| ChromeItem::Crypto(o, r)).collect();
+    items.extend(others.into_iter().map(ChromeItem::Raw));
+    let pings = rng.random_range(2..=10usize).min(budget);
+    items.extend((0..pings).map(|_| ChromeItem::Ping));
+    budget -= pings;
+    for _ in 0..items.len() {
+        if budget == 0 {
+            break;
+        }
+        let n = rng.random_range(0..=budget);
+        if n > 0 {
+            items.push(ChromeItem::Padding(n));
+            budget -= n;
+        }
+    }
+    if budget > 0 {
+        items.push(ChromeItem::Padding(budget));
+    }
+    for i in (1..items.len()).rev() {
+        items.swap(i, rng.random_range(0..=i));
+    }
+    let mut out = Vec::with_capacity(payload.len() + padding);
+    if let Some(r) = ack {
+        out.extend_from_slice(&payload[r]);
+    }
+    for item in items {
+        match item {
+            ChromeItem::Raw(r) => out.extend_from_slice(&payload[r]),
+            ChromeItem::Crypto(offset, r) => {
+                out.write_var(0x06);
+                out.write_var(offset);
+                out.write_var(r.len() as u64);
+                out.extend_from_slice(&payload[r]);
+            }
+            ChromeItem::Ping => out.push(0x01),
+            ChromeItem::Padding(n) => out.resize(out.len() + n, 0),
+        }
+    }
+    if out.len() != payload.len() + padding {
+        go_layout(buffer, start, padding, rng);
+        return;
+    }
+    buffer.truncate(start);
+    buffer.extend_from_slice(&out);
+}
+
 fn initial_frames(
     payload: &[u8],
 ) -> Option<(
@@ -338,10 +449,10 @@ fn initial_frames(
             }
             0x01 => {}
             0x02 | 0x03 => {
-                r.get_var().ok()?; // largest
-                r.get_var().ok()?; // delay
+                r.get_var().ok()?;
+                r.get_var().ok()?;
                 let ranges = r.get_var().ok()?;
-                r.get_var().ok()?; // first range
+                r.get_var().ok()?;
                 for _ in 0..ranges {
                     r.get_var().ok()?;
                     r.get_var().ok()?;
@@ -353,14 +464,14 @@ fn initial_frames(
                 }
             }
             0x06 => {
-                r.get_var().ok()?; // offset
+                r.get_var().ok()?;
                 let len = r.get_var().ok()? as usize;
                 r.set_position(r.position().checked_add(len as u64)?);
             }
             0x1c | 0x1d => {
-                r.get_var().ok()?; // error code
+                r.get_var().ok()?;
                 if ty == 0x1c {
-                    r.get_var().ok()?; // frame type
+                    r.get_var().ok()?;
                 }
                 let len = r.get_var().ok()? as usize;
                 r.set_position(r.position().checked_add(len as u64)?);

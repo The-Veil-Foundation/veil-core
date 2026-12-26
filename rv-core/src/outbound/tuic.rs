@@ -150,9 +150,9 @@ impl Client {
         let ip = crate::outbound::dial::udp_ip(&ips, self.family)
             .ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?;
         let server = SocketAddr::new(ip, self.port);
-        let endpoint = crate::quic::socket_endpoint(server, &self.quic, None, self.protect.as_ref(), 4)?;
-        let crypto = crate::quic::crypto(&self.server_name, self.insecure, &self.pins, &self.alpn)?;
-        let client_cfg = crate::quic::client_config(crypto, &self.quic, 0, true, Arc::new(AtomicU64::new(0)))?;
+        let endpoint = crate::quic::socket_endpoint(server, &self.quic, &[], self.protect.as_ref(), 4, false)?;
+        let crypto = crate::quic::crypto(&self.server_name, self.insecure, &self.pins, &self.alpn, false)?;
+        let client_cfg = crate::quic::client_config(crypto, &self.quic, 0, true, Arc::new(AtomicU64::new(0)), false)?;
 
         rv_stats::add(rv_stats::Slot::Handshakes, 1);
         let quic = endpoint

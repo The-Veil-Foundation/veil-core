@@ -63,14 +63,6 @@ impl VlessOutbound {
         Ok(Box::new(VlessStream::new(s, &req)?))
     }
 
-    pub async fn udp_session(
-        &self,
-        (first_dst, first): (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-        reply: &dyn Fn(SocketAddr, &[u8]),
-    ) -> Result<(), Error> {
-        self.udp_session_id((first_dst, first), rx, reply, None).await
-    }
     pub(crate) async fn udp_session_id(
         &self,
         (first_dst, first): (SocketAddr, Vec<u8>),
@@ -157,11 +149,9 @@ pub(crate) async fn xudp_session(
                 crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
             }
             _ = &mut idle => {
-                let deadline = last + UDP_IDLE;
-                if tokio::time::Instant::now() >= deadline {
+                if crate::udp_expired(last, idle.as_mut(), UDP_IDLE) {
                     return Ok(());
                 }
-                idle.as_mut().reset(deadline);
             }
         }
     }

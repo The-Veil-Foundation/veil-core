@@ -63,8 +63,6 @@ pub struct TransportConfig {
 }
 
 impl TransportConfig {
-    /// Initial advertised stream/connection credit, independently of the maximum windows.
-    /// Credit grows as the application reads, up to stream_receive_window/receive_window.
     pub fn initial_receive_windows(&mut self, stream: VarInt, connection: VarInt) -> &mut Self {
         self.initial_stream_receive_window = Some(stream);
         self.initial_receive_window = Some(connection);
@@ -307,15 +305,11 @@ impl TransportConfig {
         self
     }
 
-    /// Do not advertise `max_datagram_frame_size` while still receiving datagrams
-    /// (quic-go `OmitMaxDatagramFrameSize`)
     pub fn omit_datagram_param(&mut self, value: bool) -> &mut Self {
         self.omit_datagram_param = value;
         self
     }
 
-    /// Treat a peer that omits `max_datagram_frame_size` as accepting datagram frames of up to this
-    /// size (quic-go `AssumePeerMaxDatagramFrameSize`)
     pub fn assume_peer_datagram_size(&mut self, value: Option<u64>) -> &mut Self {
         self.assume_peer_datagram_size = value;
         self

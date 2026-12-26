@@ -1,14 +1,19 @@
+#[cfg(feature = "anytls")]
 pub mod anytls;
 pub mod basic;
+pub mod custom;
 pub mod dial;
 pub mod hysteria;
 pub mod shadowsocks;
 pub mod trojan;
+#[cfg(feature = "tuic")]
 pub mod tuic;
 pub mod vless;
 pub mod vless_enc;
 pub mod vmess;
+#[cfg(feature = "wireguard")]
 pub mod wireguard;
+#[cfg(feature = "yggdrasil")]
 pub mod yggdrasil;
 
 use std::io;
@@ -32,9 +37,13 @@ pub enum Proxy {
     Vmess(vmess::VmessOutbound),
     Trojan(trojan::TrojanOutbound),
     Hysteria(Rc<hysteria::Client>),
+    #[cfg(feature = "tuic")]
     Tuic(Rc<tuic::Client>),
+    #[cfg(feature = "anytls")]
     AnyTls(Rc<anytls::Client>),
+    #[cfg(feature = "wireguard")]
     WireGuard(Rc<wireguard::Client>),
+    #[cfg(feature = "yggdrasil")]
     Yggdrasil(Rc<yggdrasil::Client>),
     Shadowsocks(shadowsocks::ShadowsocksOutbound),
     #[cfg(feature = "plugins")]
@@ -57,6 +66,7 @@ impl Proxy {
                 }
                 Ok(Self::Hysteria(hysteria::Client::new(ob, h, protect)?))
             }
+            #[cfg(feature = "tuic")]
             OutboundKind::Tuic(t) => {
                 if let Some(dp) = &ob.stream.sockopt.dialer_proxy
                     && profile.outbound(dp).is_some_and(|o| o.kind.is_proxy())
@@ -65,7 +75,13 @@ impl Proxy {
                 }
                 Ok(Self::Tuic(tuic::Client::new(ob, t, protect)?))
             }
+            #[cfg(not(feature = "tuic"))]
+            OutboundKind::Tuic(_) => Err(Error::Unsupported("tuic: disabled at compile time (enable `tuic` feature)".into())),
+            #[cfg(feature = "anytls")]
             OutboundKind::AnyTls(a) => Ok(Self::AnyTls(anytls::Client::new(profile, ob, a, protect)?)),
+            #[cfg(not(feature = "anytls"))]
+            OutboundKind::AnyTls(_) => Err(Error::Unsupported("anytls: disabled at compile time (enable `anytls` feature)".into())),
+            #[cfg(feature = "wireguard")]
             OutboundKind::WireGuard(w) => {
                 if let Some(dp) = &ob.stream.sockopt.dialer_proxy
                     && profile.outbound(dp).is_some_and(|o| o.kind.is_proxy())
@@ -74,7 +90,12 @@ impl Proxy {
                 }
                 Ok(Self::WireGuard(wireguard::Client::new(ob, w, protect)?))
             }
+            #[cfg(not(feature = "wireguard"))]
+            OutboundKind::WireGuard(_) => Err(Error::Unsupported("wireguard: disabled at compile time (enable `wireguard` feature)".into())),
+            #[cfg(feature = "yggdrasil")]
             OutboundKind::Yggdrasil(y) => Ok(Self::Yggdrasil(yggdrasil::Client::new(profile, ob, y, protect)?)),
+            #[cfg(not(feature = "yggdrasil"))]
+            OutboundKind::Yggdrasil(_) => Err(Error::Unsupported("yggdrasil: disabled at compile time (enable `yggdrasil` feature)".into())),
             OutboundKind::Shadowsocks(s) => Ok(Self::Shadowsocks(shadowsocks::ShadowsocksOutbound::new(profile, ob, s, protect)?)),
             #[cfg(feature = "plugins")]
             OutboundKind::Plugin { protocol, settings } => {
@@ -96,9 +117,13 @@ impl Proxy {
             Self::Vmess(v) => v.open(Command::Tcp, dest, port).await,
             Self::Trojan(t) => t.connect(dest, port).await,
             Self::Hysteria(h) => h.connect(dest, port).await,
+            #[cfg(feature = "tuic")]
             Self::Tuic(t) => t.connect(dest, port).await,
+            #[cfg(feature = "anytls")]
             Self::AnyTls(a) => a.connect(dest, port).await,
+            #[cfg(feature = "wireguard")]
             Self::WireGuard(w) => w.connect(dest, port).await,
+            #[cfg(feature = "yggdrasil")]
             Self::Yggdrasil(y) => y.connect(dest, port).await,
             Self::Shadowsocks(s) => s.connect(dest, port).await,
             #[cfg(feature = "plugins")]
@@ -110,13 +135,15 @@ impl Proxy {
         match self {
             Self::Basic(p) => p.udp_allowed(),
             Self::Vless(v) => v.udp_allowed(port),
-            Self::Vmess(_)
-            | Self::Trojan(_)
-            | Self::Hysteria(_)
-            | Self::Tuic(_)
-            | Self::AnyTls(_)
-            | Self::WireGuard(_)
-            | Self::Yggdrasil(_) => true,
+            Self::Vmess(_) | Self::Trojan(_) | Self::Hysteria(_) => true,
+            #[cfg(feature = "tuic")]
+            Self::Tuic(_) => true,
+            #[cfg(feature = "anytls")]
+            Self::AnyTls(_) => true,
+            #[cfg(feature = "wireguard")]
+            Self::WireGuard(_) => true,
+            #[cfg(feature = "yggdrasil")]
+            Self::Yggdrasil(_) => true,
             Self::Shadowsocks(s) => s.udp_allowed(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.udp_allowed(),
@@ -130,9 +157,13 @@ impl Proxy {
             Self::Vmess(v) => v.stream().reset(),
             Self::Trojan(t) => t.stream().reset(),
             Self::Hysteria(h) => h.reset(),
+            #[cfg(feature = "tuic")]
             Self::Tuic(t) => t.reset(),
+            #[cfg(feature = "anytls")]
             Self::AnyTls(a) => a.reset(),
+            #[cfg(feature = "wireguard")]
             Self::WireGuard(w) => w.reset(),
+            #[cfg(feature = "yggdrasil")]
             Self::Yggdrasil(y) => y.reset(),
             Self::Shadowsocks(s) => s.stream().reset(),
             #[cfg(feature = "plugins")]
@@ -168,9 +199,13 @@ impl Proxy {
             Self::Vmess(v) => v.udp_session_id(first, rx, reply, gid).await,
             Self::Trojan(t) => t.udp_session(first, rx, reply).await,
             Self::Hysteria(h) => h.udp_session(first, rx, reply).await,
+            #[cfg(feature = "tuic")]
             Self::Tuic(t) => t.udp_session(first, rx, reply).await,
+            #[cfg(feature = "anytls")]
             Self::AnyTls(a) => a.udp_session(first, rx, reply).await,
+            #[cfg(feature = "wireguard")]
             Self::WireGuard(w) => w.udp_session(first, rx, reply).await,
+            #[cfg(feature = "yggdrasil")]
             Self::Yggdrasil(y) => y.udp_session(first, rx, reply).await,
             Self::Shadowsocks(s) => s.udp_session(first, rx, reply).await,
             #[cfg(feature = "plugins")]
@@ -291,5 +326,44 @@ mod read_buffer_tests {
         }
         r.consume(4);
         assert_eq!(r.data(), &big[..]);
+    }
+
+    #[test]
+    fn optional_protocol_feature_gates_behave_consistently() {
+        let cases = [
+            (
+                "tuic",
+                cfg!(feature = "tuic"),
+                r#"{"outbounds":[{"tag":"p","protocol":"tuic","settings":{"address":"127.0.0.1","port":8443,"uuid":"11111111-2222-3333-4444-555555555555","password":"s"}}]}"#,
+            ),
+            (
+                "anytls",
+                cfg!(feature = "anytls"),
+                r#"{"outbounds":[{"tag":"p","protocol":"anytls","settings":{"address":"127.0.0.1","port":443,"password":"s"}}]}"#,
+            ),
+            (
+                "wireguard",
+                cfg!(feature = "wireguard"),
+                r#"{"outbounds":[{"tag":"p","protocol":"wireguard","settings":{"server":"127.0.0.1","server_port":51820,"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peer_public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}}]}"#,
+            ),
+            (
+                "yggdrasil",
+                cfg!(feature = "yggdrasil"),
+                r#"{"outbounds":[{"tag":"p","protocol":"yggdrasil","settings":{"peers":["tcp://127.0.0.1:1234"]}}]}"#,
+            ),
+        ];
+        for (name, enabled, raw) in cases {
+            let p = rv_config::parse_subscription(raw).unwrap().remove(0);
+            let res = super::Proxy::build(&p, "p", None);
+            if enabled {
+                assert!(res.is_ok(), "{name} should build when enabled: {:?}", res.err());
+            } else {
+                let err = res.err().expect("disabled protocol must error");
+                assert!(
+                    matches!(err, crate::Error::Unsupported(ref msg) if msg.contains(name)),
+                    "{name} unexpected error: {err:?}"
+                );
+            }
+        }
     }
 }

@@ -28,7 +28,7 @@ fn repeated_geosite_reference_is_expanded_once() {
 fn rule_regex_that_expands_past_a_mebibyte_is_refused() {
     let geo = GeoData::default();
     let rule = |r: &str| json!({"rules": [{"type": "field", "domain": [format!("regexp:{r}")], "outboundTag": "direct"}]});
-    assert!(Router::new(&rule("(?:.{1000}){100}"), &geo).is_err());
+    assert_eq!(Router::new(&rule("(?:.{1000}){100}"), &geo).unwrap().warnings().len(), 1);
     let many: Vec<String> = (0..300).map(|i| format!("regexp:^.+\\.site{i}\\.example$")).collect();
     Router::new(&json!({"rules": [{"type": "field", "domain": many, "outboundTag": "direct"}]}), &geo).unwrap();
 }

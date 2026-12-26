@@ -2,7 +2,7 @@ use crate::{DialOptions, Protect};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,7 +52,7 @@ pub fn configure(name: &str) -> io::Result<()> {
     }
     changed |= std::mem::replace(&mut *MODE.write().unwrap(), mode) != mode;
     if changed {
-        forget();
+        crate::forget_lookups();
     }
     Ok(())
 }
@@ -80,7 +80,7 @@ pub fn parse_hop(s: &str) -> Option<Hop> {
     })
 }
 
-fn split_host_port(s: &str, default: u16) -> Option<(String, u16)> {
+pub fn split_host_port(s: &str, default: u16) -> Option<(String, u16)> {
     if s.is_empty() {
         return None;
     }
@@ -185,7 +185,7 @@ async fn resolve_one(host: &str, protect: Option<&Protect>, mode: Bootstrap) -> 
     Ok(ips)
 }
 
-fn packet(host: &str, ty: u16) -> io::Result<(u16, Vec<u8>)> {
+pub(crate) fn packet(host: &str, ty: u16) -> io::Result<(u16, Vec<u8>)> {
     use ring::rand::SecureRandom;
     let mut id = [0; 2];
     ring::rand::SystemRandom::new().fill(&mut id).map_err(|_| io::Error::other("DNS RNG"))?;
@@ -222,20 +222,9 @@ async fn query(host: &str, ty: u16, protect: Option<&Protect>, mode: Bootstrap) 
 }
 
 async fn doh(tcp: tokio::net::TcpStream, name: &str, port: u16, path: &str, body: &[u8], id: u16) -> io::Result<Vec<IpAddr>> {
-    let cfg = Arc::new(rv_tls::ClientConfig {
-        server_name: name.into(),
-        alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        alpn_override: true,
-        fingerprint: rv_tls::Fingerprint::Chrome,
-        verify: rv_tls::Verify::WebPki,
-    });
+    let cfg = rv_tls::ClientConfig::chrome(name, &[b"h2", b"http/1.1"]);
     let mut tls = rv_tls::connect(tcp, cfg).await.map_err(io::Error::other)?;
-    let authority = match (port, name.contains(':')) {
-        (443, false) => name.to_string(),
-        (443, true) => format!("[{name}]"),
-        (_, false) => format!("{name}:{port}"),
-        (_, true) => format!("[{name}]:{port}"),
-    };
+    let authority = crate::authority(name, port, 443);
     if tls.alpn() == Some(b"h2") {
         let packet = h2_query(tls, &authority, path, body).await?;
         return crate::dns_answer(&packet, id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad DoH DNS response"));
@@ -293,22 +282,9 @@ async fn custom_hop(hop: &Hop, body: &[u8], id: u16, protect: Option<&Protect>, 
         Hop::Https { host, port, path } => doh(dial(host, *port, opts).await?, host, *port, path, body, id).await,
         Hop::Tls { host, port } => {
             let tcp = dial(host, *port, opts).await?;
-            let cfg = Arc::new(rv_tls::ClientConfig {
-                server_name: host.clone(),
-                alpn: vec![b"dot".to_vec()],
-                alpn_override: true,
-                fingerprint: rv_tls::Fingerprint::Chrome,
-                verify: rv_tls::Verify::WebPki,
-            });
+            let cfg = rv_tls::ClientConfig::chrome(host, &[b"dot"]);
             let mut tls = rv_tls::connect(tcp, cfg).await.map_err(io::Error::other)?;
-            let mut frame = (body.len() as u16).to_be_bytes().to_vec();
-            frame.extend_from_slice(body);
-            tls.write_all(&frame).await?;
-            tls.flush().await?;
-            let mut len = [0u8; 2];
-            tls.read_exact(&mut len).await?;
-            let mut reply = vec![0u8; u16::from_be_bytes(len) as usize];
-            tls.read_exact(&mut reply).await?;
+            let reply = crate::dns_tcp(&mut tls, body).await?;
             crate::dns_answer(&reply, id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad DoT DNS response"))
         }
     }
@@ -320,15 +296,7 @@ async fn h2_query<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     path: &str,
     body: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let (send, conn) = h2::client::Builder::new()
-        .enable_push(false)
-        .initial_window_size(4 << 20)
-        .initial_connection_window_size((1 << 30) + 65535)
-        .max_frame_size(1 << 20)
-        .max_header_list_size(10 << 20)
-        .handshake::<_, bytes::Bytes>(tls)
-        .await
-        .map_err(io::Error::other)?;
+    let (send, conn) = rv_tls::go_http2().handshake::<_, bytes::Bytes>(tls).await.map_err(io::Error::other)?;
     let exchange = async {
         let mut send = send.ready().await.map_err(io::Error::other)?;
         let req = http::Request::builder()

@@ -4,10 +4,19 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+default = ["anytls", "tuic", "wireguard", "yggdrasil"]
+anytls = ["rv-core/anytls"]
+tuic = ["rv-core/tuic"]
+wireguard = ["rv-core/wireguard"]
+yggdrasil = ["rv-core/yggdrasil"]
+low-memory = ["rv-core/low-memory"]
+plugins = ["rv-core/plugins"]
+
 [dependencies]
 anyhow = "1.0.104"
 rv-config = { version = "0.2.0", path = "../rv-config" }
-rv-core = { version = "0.2.0", path = "../rv-core" }
+rv-core = { version = "0.2.0", path = "../rv-core", default-features = false }
 tokio = { version = "1.53.1", features = ["rt", "net", "io-util", "time", "macros", "signal"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

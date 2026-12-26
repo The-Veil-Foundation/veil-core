@@ -4,17 +4,42 @@ mod proxy_auth;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use rv_core::engine::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
+pub async fn serve(listener: TcpListener, engine: impl Fn() -> Rc<Engine>) {
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            a = listener.accept() => {
+                let Ok((s, src)) = a else {
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                };
+                let engine = engine();
+                conns.spawn_local(async move {
+                    if let Err(e) = handle(&engine, s, src).await {
+                        tracing::debug!(target: "rv::core", "proxy conn: {e}");
+                    }
+                });
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
+    }
+}
 
 async fn relay<S: AsyncRead + AsyncWrite + Unpin>(engine: &Engine, s: S, src: SocketAddr, dst: SocketAddr) -> io::Result<()> {
     rv_stats::add(rv_stats::Slot::TcpTotal, 1);
     let _active = rv_stats::Active::new(rv_stats::Slot::TcpActive);
-    engine.tcp_from(rv_host::Counted(rv_host::Plain(s)), Some(src), dst).await.map_err(|e| {
-        rv_host::count_error(&e);
+    engine.tcp_from(crate::Counted(crate::Plain(s)), Some(src), dst).await.map_err(|e| {
+        crate::count_error(&e);
         io::Error::other(e)
     })
 }
@@ -23,7 +48,7 @@ fn dest(host: &str, port: u16) -> io::Result<SocketAddr> {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     let h = h.strip_suffix('.').unwrap_or(h);
     match h.parse::<IpAddr>() {
-        Ok(ip) => Ok(SocketAddr::new(ip, port)),
+        Ok(ip) => Ok(SocketAddr::new(ip.to_canonical(), port)),
         Err(_) if rv_core::dns::fake::valid(h) => Ok(SocketAddr::new(IpAddr::V4(rv_core::dns::fake::ip_for(h)), port)),
         Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "proxy: bad host name")),
     }
@@ -63,7 +88,8 @@ pub async fn handle_authenticated(engine: &Engine, mut s: TcpStream, src: Socket
     let request = lines.next().unwrap_or("");
     if let Some(password) = password {
         if !proxy_auth::http_authorized(lines.clone(), password) {
-            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Veil\"\r\nConnection: close\r\n\r\n").await?;
+            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Veil\"\r\nConnection: close\r\n\r\n")
+                .await?;
             return Ok(());
         }
     }
@@ -175,8 +201,7 @@ impl AsyncWrite for Prefixed {
     }
 }
 
-#[cfg(test)]
-pub(crate) static PIPE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static PIPE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -232,6 +257,7 @@ mod tests {
         assert_eq!(split_host_port("example.com", 443), ("example.com".into(), 443));
         assert_eq!(split_host_port("[2001:db8::1]:80", 443), ("2001:db8::1".into(), 80));
         assert!(dest("1.2.3.4", 80).unwrap().ip().is_ipv4());
+        assert_eq!(dest("::ffff:192.168.1.5", 80).unwrap(), "192.168.1.5:80".parse().unwrap());
         assert!(rv_core::dns::fake::is_fake(dest("example.com", 80).unwrap().ip()));
         assert!(dest("bad host\n7 victim.test", 80).is_err() && dest(&"a".repeat(300), 80).is_err());
     }

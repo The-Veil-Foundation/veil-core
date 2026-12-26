@@ -10,6 +10,7 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use h2::client::{ResponseFuture, SendRequest};
 use h2::{RecvStream, SendStream};
+use rv_xhttp::transport::h2err;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::outbound::dial::Dialer;
@@ -20,17 +21,31 @@ const MAX_HUNK: usize = rv_xhttp::activity::XRAY_BUFFER;
 const MAX_MESSAGE: usize = 4 << 20;
 const DATA_FRAME_BUDGET: usize = rv_xhttp::activity::BDP_LIMIT as usize / 2;
 
-fn h2err(e: h2::Error) -> io::Error {
-    if e.is_io() {
-        return e.into_io().unwrap();
+pub(crate) fn poll_send(
+    send: &mut Option<SendStream<Bytes>>,
+    pending: &mut Bytes,
+    cx: &mut Context<'_>,
+    error: fn(h2::Error) -> io::Error,
+) -> Poll<io::Result<()>> {
+    while !pending.is_empty() {
+        let Some(send) = send.as_mut() else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        send.reserve_capacity(pending.len());
+        match ready!(send.poll_capacity(cx)) {
+            Some(Ok(n)) if n > 0 => {
+                let chunk = pending.split_to(n.min(pending.len()));
+                send.send_data(chunk, false).map_err(error)?;
+            }
+            Some(Ok(_)) => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Some(Err(e)) => return Poll::Ready(Err(error(e))),
+            None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
     }
-    if e.is_remote()
-        && e.is_reset()
-        && let Some(r) = e.reason().filter(|r| *r == h2::Reason::INTERNAL_ERROR || *r == h2::Reason::CANCEL)
-    {
-        return io::Error::new(io::ErrorKind::ConnectionReset, format!("stream reset by server ({r:?})"));
-    }
-    io::Error::other(e)
+    Poll::Ready(Ok(()))
 }
 
 fn path_escape(s: &str) -> String {
@@ -230,7 +245,6 @@ impl Pool {
                     busy,
                     Some(activity),
                     bdp,
-                    false,
                 )
                 .await;
                 if let Err(e) = r {
@@ -388,25 +402,7 @@ impl GrpcStream {
     }
 
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.pending.is_empty() {
-            let Some(send) = self.send.as_mut() else {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            };
-            send.reserve_capacity(self.pending.len());
-            match ready!(send.poll_capacity(cx)) {
-                Some(Ok(n)) if n > 0 => {
-                    let chunk = self.pending.split_to(n.min(self.pending.len()));
-                    send.send_data(chunk, false).map_err(h2err)?;
-                }
-                Some(Ok(_)) => {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                Some(Err(e)) => return Poll::Ready(Err(h2err(e))),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            }
-        }
-        Poll::Ready(Ok(()))
+        poll_send(&mut self.send, &mut self.pending, cx, h2err)
     }
 }
 

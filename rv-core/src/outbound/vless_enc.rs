@@ -3,7 +3,7 @@ use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use aes::cipher::{KeyIvInit, StreamCipher};
 use ml_kem::kem::Decapsulate;
@@ -221,31 +221,15 @@ impl Xor {
         Xor { ctr, skip, header: Vec::with_capacity(5) }
     }
 
-    fn out(&mut self, mut p: &mut [u8]) {
-        loop {
-            if p.len() <= self.skip {
-                self.skip -= p.len();
-                return;
-            }
-            p = &mut p[self.skip..];
-            self.skip = 0;
-            let need = 5 - self.header.len();
-            if p.len() < need {
-                self.header.extend_from_slice(p);
-                self.ctr.apply_keystream(p);
-                return;
-            }
-            let mut h = std::mem::take(&mut self.header);
-            h.extend_from_slice(&p[..need]);
-            self.skip = decode_header(&h).unwrap_or_else(|l| l);
-            h.clear();
-            self.header = h;
-            self.ctr.apply_keystream(&mut p[..need]);
-            p = &mut p[need..];
-        }
+    fn out(&mut self, p: &mut [u8]) {
+        self.mask::<true>(p);
     }
 
-    fn inp(&mut self, mut p: &mut [u8]) {
+    fn inp(&mut self, p: &mut [u8]) {
+        self.mask::<false>(p);
+    }
+
+    fn mask<const OUT: bool>(&mut self, mut p: &mut [u8]) {
         loop {
             if p.len() <= self.skip {
                 self.skip -= p.len();
@@ -254,17 +238,19 @@ impl Xor {
             p = &mut p[self.skip..];
             self.skip = 0;
             let need = 5 - self.header.len();
-            if p.len() < need {
-                self.ctr.apply_keystream(p);
-                self.header.extend_from_slice(p);
+            let n = need.min(p.len());
+            if OUT {
+                self.header.extend_from_slice(&p[..n]);
+            }
+            self.ctr.apply_keystream(&mut p[..n]);
+            if !OUT {
+                self.header.extend_from_slice(&p[..n]);
+            }
+            if n < need {
                 return;
             }
-            self.ctr.apply_keystream(&mut p[..need]);
-            let mut h = std::mem::take(&mut self.header);
-            h.extend_from_slice(&p[..need]);
-            self.skip = decode_header(&h).unwrap_or_else(|l| l);
-            h.clear();
-            self.header = h;
+            self.skip = decode_header(&self.header).unwrap_or_else(|l| l);
+            self.header.clear();
             p = &mut p[need..];
         }
     }
@@ -276,9 +262,20 @@ enum NfsKey {
 }
 
 struct Ticket {
-    expire: Instant,
+    expire: (Instant, SystemTime),
     pfs_key: [u8; 64],
     ticket: [u8; 16],
+}
+
+impl Ticket {
+    fn new(seconds: u16, pfs_key: [u8; 64], ticket: [u8; 16]) -> Self {
+        let life = Duration::from_secs(seconds.into());
+        Ticket { expire: (Instant::now() + life, SystemTime::now() + life), pfs_key, ticket }
+    }
+
+    fn valid(&self) -> bool {
+        Instant::now() < self.expire.0 && SystemTime::now() < self.expire.1
+    }
 }
 
 pub struct Client {
@@ -377,7 +374,7 @@ impl Client {
 
         if self.zero_rtt {
             let t = self.ticket.borrow();
-            if let Some(t) = t.as_ref().filter(|t| Instant::now() < t.expire) {
+            if let Some(t) = t.as_ref().filter(|t| t.valid()) {
                 let mut united = t.pfs_key.to_vec();
                 united.extend_from_slice(&nfs_key);
                 nfs.seal(&mut hello, &[0, 32], &[]);
@@ -449,8 +446,7 @@ impl Client {
         let seconds = u16::from_be_bytes([ticket[0], ticket[1]]);
         let ticket16: [u8; 16] = ticket[..16].try_into().unwrap();
         if self.zero_rtt && seconds > 0 {
-            *self.ticket.borrow_mut() =
-                Some(Ticket { expire: Instant::now() + Duration::from_secs(seconds as u64), pfs_key, ticket: ticket16 });
+            *self.ticket.borrow_mut() = Some(Ticket::new(seconds, pfs_key, ticket16));
         }
 
         let mut len = [0u8; 18];
@@ -527,13 +523,7 @@ impl EncStream {
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.out_pos < self.out.len() {
-            let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.out[self.out_pos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.out_pos += n;
-        }
+        ready!(rv_net::poll_write_all(&mut self.io, cx, &self.out, &mut self.out_pos))?;
         self.out.clear();
         self.out_pos = 0;
         Poll::Ready(Ok(()))
@@ -726,6 +716,20 @@ mod tests {
         assert_eq!(decode_header(&[23, 3, 3, 0x41, 0x00]), Ok(16640));
         assert!(decode_header(&[23, 3, 3, 0x41, 0x01]).is_err());
         assert_eq!(decode_header(&[22, 3, 3, 0, 40]), Err(0));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_expired_while_the_device_slept_is_not_used() {
+        let key = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [9u8; 32]);
+        let c = Client::new(&VlessEncryption::parse(&format!("mlkem768x25519plus.native.0rtt.{key}")).unwrap()).unwrap();
+        let zero_rtt = async || {
+            let (a, _b) = tokio::io::duplex(1 << 16);
+            tokio::time::timeout(Duration::from_millis(300), c.handshake(Box::new(a))).await.is_ok_and(|r| r.is_ok())
+        };
+        *c.ticket.borrow_mut() = Some(Ticket::new(600, [1; 64], [2; 16]));
+        assert!(zero_rtt().await);
+        c.ticket.borrow_mut().as_mut().unwrap().expire.1 = SystemTime::now() - Duration::from_secs(1);
+        assert!(!zero_rtt().await);
     }
 
     #[tokio::test]

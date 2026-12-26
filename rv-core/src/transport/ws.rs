@@ -83,6 +83,7 @@ fn frame_mask() -> [u8; 4] {
 pub async fn open(settings: Rc<Settings>, io: BoxStream) -> io::Result<WsStream> {
     let mut ws = WsStream {
         phase: Phase::Idle(io),
+        early_sent: 0,
         settings,
         rbuf: ReadBuffer::default(),
         flush_pending: false,
@@ -181,6 +182,7 @@ pub async fn read_head(io: &mut BoxStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
 
 pub struct WsStream {
     phase: Phase,
+    early_sent: usize,
     settings: Rc<Settings>,
     rbuf: ReadBuffer,
     flush_pending: bool,
@@ -325,12 +327,12 @@ impl WsStream {
         }
     }
 
-    fn poll_open(&mut self, cx: &mut Context<'_>, early: Option<&[u8]>) -> Poll<io::Result<usize>> {
+    fn poll_open(&mut self, cx: &mut Context<'_>, early: Option<&[u8]>) -> Poll<io::Result<()>> {
         loop {
             match std::mem::replace(&mut self.phase, Phase::Taken) {
                 Phase::Open(io) => {
                     self.phase = Phase::Open(io);
-                    return Poll::Ready(Ok(0));
+                    return Poll::Ready(Ok(()));
                 }
                 Phase::Idle(io) => {
                     let ed = early.filter(|b| !b.is_empty() && b.len() <= self.settings.early_data).map(<[u8]>::to_vec);
@@ -346,7 +348,8 @@ impl WsStream {
                     Poll::Ready(Ok((io, rest))) => {
                         self.phase = Phase::Open(io);
                         self.rbuf = ReadBuffer::from_vec(rest);
-                        return Poll::Ready(Ok(used));
+                        self.early_sent = used;
+                        return Poll::Ready(Ok(()));
                     }
                 },
                 Phase::Taken => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
@@ -549,7 +552,8 @@ impl AsyncRead for WsStream {
 impl AsyncWrite for WsStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let me = &mut *self;
-        let used = ready!(me.poll_open(cx, Some(buf)))?;
+        ready!(me.poll_open(cx, Some(buf)))?;
+        let used = std::mem::take(&mut me.early_sent);
         if used > 0 {
             return Poll::Ready(Ok(used));
         }
@@ -606,6 +610,41 @@ mod wire_tests {
         assert_eq!(readable((1 << 32) + 3, 10), 10);
         assert_eq!(readable(3, 10), 3);
     }
+    #[tokio::test]
+    async fn early_data_is_not_sent_twice_when_the_reader_finishes_the_handshake() {
+        use std::future::poll_fn;
+        let cfg = rv_config::Ws { path: "/t".into(), early_data: 2048, ..Default::default() };
+        let (client, mut server) = tokio::io::duplex(8192);
+        let mut ws = open(Rc::new(Settings::new(&cfg, "test.local")), Box::new(client)).await.unwrap();
+        assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut ws).poll_write(cx, b"early").is_pending())).await);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(server.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let header = |name: &str| {
+            head.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string())).unwrap()
+        };
+        assert_eq!(header("sec-websocket-protocol"), "ZWFybHk");
+        let hash = ring::digest::digest(
+            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            format!("{}{GUID}", header("sec-websocket-key")).as_bytes(),
+        );
+        let accept = base64::engine::general_purpose::STANDARD.encode(hash);
+        server.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut b = [0u8; 16];
+        assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut ws).poll_read(cx, &mut ReadBuf::new(&mut b)).is_pending())).await);
+        ws.write_all(b"early").await.unwrap();
+        ws.write_all(b"next").await.unwrap();
+        ws.flush().await.unwrap();
+        let mut frame = [0u8; 10];
+        server.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame[1], 0x80 | 4);
+        let mask = [frame[2], frame[3], frame[4], frame[5]];
+        apply_mask(&mut frame[6..], mask);
+        assert_eq!(&frame[6..], b"next");
+    }
+
     #[tokio::test]
     async fn half_close_keeps_the_response_readable() {
         let (client, mut peer) = tokio::io::duplex(65536);

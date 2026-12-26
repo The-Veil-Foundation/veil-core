@@ -202,7 +202,6 @@ impl Header {
                     | header::COOKIE
                     | header::SET_COOKIE
             ),
-            // Go hpack индексирует пути, включая пути gRPC.
             Header::Path(..) => false,
             _ => false,
         }

@@ -4,7 +4,7 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 
 > **Upstream attribution / Авторство:**
 > Based on `core/` from **[yzewe/ryNet](https://github.com/yzewe/ryNet)** by **[@yzewe](https://github.com/yzewe)**
-> (commit [`1b746e0`](https://github.com/yzewe/ryNet/commit/1b746e09ab19650af5056502f29db6cf330a1e49), `v1.23.0`, 2026-12-14).
+> (commit [`72ce6b8`](https://github.com/yzewe/ryNet/commit/72ce6b8), `v1.25.0`, 2026-12-25).
 > Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
 
 ---
@@ -13,11 +13,13 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 
 - **`veil-core` CLI binary** (`rv-desktop/src/veil_core.rs`): `version`, `run -c <config.json>`, `ping -c <ping.json>`, and a loopback Clash-compatible Control API (`/version`, `/proxies`, `PUT /proxies/proxy` hot-swap, `/traffic`, `/connections`).
 - **Native macOS TUN (`utun`) & Darwin `libproc` per-process routing** (`tun_macos.rs`, `owner_macos.rs`): split-default routes, `-ifscope` physical interface protection (`IP_BOUND_IF`/`IPV6_BOUND_IF`), DNS save/restore with upstream DNS caching.
-- **Native outbounds for TUIC v5, AnyTLS, and WireGuard**:
+- **Native outbounds for TUIC v5, AnyTLS, WireGuard, and Yggdrasil** (enabled by default in `rv-core` and individually toggleable via Cargo features `tuic`, `anytls`, `wireguard`, `yggdrasil`):
   - **TUIC v5** (`rv-core/src/outbound/tuic.rs`): QUIC (`quinn`), TLS keying material exporter (`Authenticate`), TCP `Connect`, UDP `native` (with fragmentation/reassembly) and `quic` relay modes, `Dissociate`.
   - **AnyTLS** (`rv-core/src/outbound/anytls.rs`): TLS/REALITY multiplexed stream framing (`SYN`/`PSH`/`FIN`/`SETTINGS`/`SYNACK`/`HEART_*`) and UoT v2 UDP.
   - **WireGuard** (`rv-core/src/outbound/wireguard.rs`): pure-Rust Noise_IKpsk2 (`x25519-dalek` + `blake2` + `ring` ChaCha20-Poly1305 + PSK + `reserved` bytes + keepalive/rekey) over an embedded `smoltcp` userspace IP stack.
-- **On-demand `geosite.dat` / `geoip.dat` loading** (`geodat::load_dat_dir`): decodes only the categories/countries referenced by active rules from `geo_dir`.
+  - **Yggdrasil v0.5** (`rv-core/src/outbound/yggdrasil.rs`): native Ironwood mesh (`tcp`/`tls`/`ws`/`wss`/`quic` peers, `200::/7` via `smoltcp`, `dialerProxy` chaining).
+- **On-demand streaming `geosite.dat` / `geoip.dat` loading** (`rv_core::geodat::load_dat_dir`): decodes only the categories/countries referenced by active rules from `geo_dir`.
+- **Low-memory / router profile (`low-memory` feature)**: reduces non-zero-copy TCP relay pipe buffers from `64 KiB` (desktop) to `16 KiB` (automatically enabled on iOS and Android), and `--no-default-features` strips `smoltcp`, `petrified`, `yggdrasil-proto`, `hex`, and the optional native outbounds.
 
 ## Supported Protocols
 
@@ -81,6 +83,10 @@ the goal is to select an application. Internal lookups with no client port skip 
 ```bash
 # Build the veil-core runner binary (release)
 cargo build --release -p rv-desktop --bin veil-core
+
+# Build a slim / low-memory core (e.g. for OpenWrt routers: 16 KiB pipe buffers, no extra protocols/smoltcp)
+cargo build --release -p rv-desktop --bin veil-core --no-default-features --features low-memory
+cargo build --release -p rv-cli --no-default-features --features low-memory
 
 ./target/release/veil-core version
 ./target/release/veil-core run -c config.json

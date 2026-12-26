@@ -44,6 +44,7 @@ const TCP_PENDING_IDLE: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HOLD: Duration = Duration::from_secs(2);
 const HOLD_MAX: Duration = Duration::from_secs(30);
+const WARN_AFTER: u32 = 3;
 
 struct Query {
     msg: Vec<u8>,
@@ -705,6 +706,11 @@ fn stalls_at(p: &Pending, last_read: Option<tokio::time::Instant>) -> Option<tok
     last_read.is_none_or(|r| r < p.at).then(|| p.at + p.query.limit.min(QUERY_TIMEOUT))
 }
 
+fn waits(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(kind, NetworkUnreachable | NetworkDown | AddrNotAvailable | ResourceBusy)
+}
+
 async fn worker(handler: Rc<dyn Handler>, upstream: usize, mut rx: mpsc::Receiver<Query>, mut network: watch::Receiver<u64>) {
     let name = handler.dns_label(upstream);
     let mut next_id: u16 = 1;
@@ -731,9 +737,7 @@ async fn worker(handler: Rc<dyn Handler>, upstream: usize, mut rx: mpsc::Receive
         network.mark_unchanged();
         let t0 = tokio::time::Instant::now();
         let stream = tokio::select! {
-            r = tokio::time::timeout(CONNECT_TIMEOUT, handler.dns_stream(upstream)) => {
-                r.unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")))
-            }
+            biased;
             r = network.changed(), if net_alive => {
                 if r.is_err() {
                     net_alive = false;
@@ -745,15 +749,25 @@ async fn worker(handler: Rc<dyn Handler>, upstream: usize, mut rx: mpsc::Receive
                 }
                 continue;
             }
+            r = tokio::time::timeout(CONNECT_TIMEOUT, handler.dns_stream(upstream)) => {
+                r.unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")))
+            }
         };
         let mut stream = match stream {
             Ok(s) => s,
+            Err(e) if waits(e.kind()) => {
+                held_until = Some(tokio::time::Instant::now() + HOLD);
+                tracing::debug!(target: "rv::dns", "dns upstream {name}: {e}");
+                queue.clear();
+                while rx.try_recv().is_ok() {}
+                continue;
+            }
             Err(e) => {
                 fails = fails.saturating_add(1);
                 let hold = HOLD.saturating_mul(1 << (fails - 1).min(4)).min(HOLD_MAX);
                 held_until = Some(tokio::time::Instant::now() + hold);
-                if fails.is_power_of_two() {
-                    tracing::warn!("dns upstream {name}: {e} (failures in a row: {fails}, held {}s)", hold.as_secs());
+                if fails == WARN_AFTER {
+                    tracing::warn!("dns upstream {name} does not answer: {e}");
                 } else {
                     tracing::debug!(target: "rv::dns", "dns upstream {name}: {e} (failures in a row: {fails})");
                 }
@@ -762,6 +776,9 @@ async fn worker(handler: Rc<dyn Handler>, upstream: usize, mut rx: mpsc::Receive
                 continue;
             }
         };
+        if fails >= WARN_AFTER {
+            tracing::info!("dns upstream {name} answers again");
+        }
         fails = 0;
         held_until = None;
         tracing::debug!(target: "rv::dns", "upstream {name} connected ms={}", t0.elapsed().as_millis());
@@ -910,18 +927,7 @@ mod tests {
     }
 
     impl crate::Handler for Lossy {
-        fn tcp(&self, _: crate::TcpConn, _: SocketAddr, _: SocketAddr) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
-        }
-        fn dns_stream(&self, _: usize) -> crate::LocalBoxFuture<std::io::Result<crate::BoxStream>> {
-            Box::pin(async { Err(std::io::Error::other("none")) })
-        }
-        fn dns_label(&self, _: usize) -> String {
-            String::new()
-        }
-        fn dns_route(&self, _: &[u8]) -> DnsRoute {
-            DnsRoute::Servers(Vec::new())
-        }
+        idle_handler!(tcp dns_stream dns_label dns_route udp_route udp);
         fn dns_direct(&self, server: SocketAddr, msg: Vec<u8>) -> crate::LocalBoxFuture<Option<Vec<u8>>> {
             let n = self.calls.get();
             self.calls.set(n + 1);
@@ -932,12 +938,6 @@ mod tests {
                 }
                 Some(answer(&msg))
             })
-        }
-        fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
-            None
-        }
-        fn udp(&self, _: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: crate::UdpReply) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
         }
     }
 
@@ -1128,15 +1128,7 @@ mod tests {
     }
 
     impl crate::Handler for Slow {
-        fn tcp(&self, _: crate::TcpConn, _: SocketAddr, _: SocketAddr) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
-        }
-        fn dns_stream(&self, _: usize) -> crate::LocalBoxFuture<std::io::Result<crate::BoxStream>> {
-            Box::pin(async { Err(std::io::Error::other("none")) })
-        }
-        fn dns_label(&self, _: usize) -> String {
-            String::new()
-        }
+        idle_handler!(tcp dns_stream dns_label udp_route udp);
         fn dns_route(&self, _: &[u8]) -> DnsRoute {
             DnsRoute::Servers(vec![(DnsHop::Direct("192.0.2.1:53".parse().unwrap()), Duration::from_secs(4))])
         }
@@ -1150,12 +1142,6 @@ mod tests {
                 }
                 Some(answer(&msg))
             })
-        }
-        fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
-            None
-        }
-        fn udp(&self, _: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: crate::UdpReply) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
         }
     }
 
@@ -1269,10 +1255,7 @@ mod tests {
             if s.read_exact(&mut q).await.is_err() {
                 return;
             }
-            let r = answer(&q);
-            let mut out = (r.len() as u16).to_be_bytes().to_vec();
-            out.extend_from_slice(&r);
-            if s.write_all(&out).await.is_err() {
+            if s.write_all(&framed(&answer(&q))).await.is_err() {
                 return;
             }
         }
@@ -1284,9 +1267,7 @@ mod tests {
     }
 
     impl crate::Handler for Streams {
-        fn tcp(&self, _: crate::TcpConn, _: SocketAddr, _: SocketAddr) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
-        }
+        idle_handler!(tcp dns_label dns_route dns_direct udp_route udp);
         fn dns_stream(&self, _: usize) -> crate::LocalBoxFuture<std::io::Result<crate::BoxStream>> {
             self.opened.set(self.opened.get() + 1);
             let (near, far) = tokio::io::duplex(64 * 1024);
@@ -1296,21 +1277,6 @@ mod tests {
                 tokio::task::spawn_local(serve(far));
             }
             Box::pin(async move { Ok(Box::new(near) as crate::BoxStream) })
-        }
-        fn dns_label(&self, _: usize) -> String {
-            String::new()
-        }
-        fn dns_route(&self, _: &[u8]) -> DnsRoute {
-            DnsRoute::Servers(Vec::new())
-        }
-        fn dns_direct(&self, _: SocketAddr, _: Vec<u8>) -> crate::LocalBoxFuture<Option<Vec<u8>>> {
-            Box::pin(async { None })
-        }
-        fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
-            None
-        }
-        fn udp(&self, _: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: crate::UdpReply) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
         }
     }
 
@@ -1367,9 +1333,7 @@ mod tests {
     }
 
     impl crate::Handler for Net {
-        fn tcp(&self, _: crate::TcpConn, _: SocketAddr, _: SocketAddr) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
-        }
+        idle_handler!(tcp dns_label udp_route udp);
         fn generation(&self) -> u64 {
             self.generation.get()
         }
@@ -1389,9 +1353,6 @@ mod tests {
                 Ok(Box::new(near) as crate::BoxStream)
             })
         }
-        fn dns_label(&self, _: usize) -> String {
-            String::new()
-        }
         fn dns_route(&self, _: &[u8]) -> DnsRoute {
             self.routes.set(self.routes.get() + 1);
             DnsRoute::Servers(self.route.borrow().clone())
@@ -1408,12 +1369,6 @@ mod tests {
                     Says::Silent => std::future::pending().await,
                 }
             })
-        }
-        fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
-            None
-        }
-        fn udp(&self, _: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: crate::UdpReply) -> crate::LocalBoxFuture<()> {
-            Box::pin(async {})
         }
     }
 
@@ -1506,6 +1461,32 @@ mod tests {
                 tokio::time::sleep(HOLD).await;
                 resolve(inner.clone(), query("late.example"), hops, udp_asker(), inner.epoch()).await;
                 assert_eq!(h.opened.get(), 2);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_network_or_the_server_does_not_grow_the_hold() {
+        struct Waiting(Cell<u32>, std::io::ErrorKind);
+        impl crate::Handler for Waiting {
+            idle_handler!(tcp dns_label dns_route dns_direct udp_route udp);
+            fn dns_stream(&self, _: usize) -> crate::LocalBoxFuture<std::io::Result<crate::BoxStream>> {
+                self.0.set(self.0.get() + 1);
+                let kind = self.1;
+                Box::pin(async move { Err(kind.into()) })
+            }
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for kind in [std::io::ErrorKind::NetworkUnreachable, std::io::ErrorKind::ResourceBusy] {
+                    let h = Rc::new(Waiting(Cell::new(0), kind));
+                    let (inner, _packets, _net) = rig(h.clone());
+                    for i in 0..10 {
+                        resolve(inner.clone(), query(&format!("n{i}.example")), vec![stream()], udp_asker(), inner.epoch()).await;
+                        tokio::time::sleep(HOLD).await;
+                    }
+                    assert_eq!(h.0.get(), 10, "{kind:?}");
+                }
             })
             .await;
     }

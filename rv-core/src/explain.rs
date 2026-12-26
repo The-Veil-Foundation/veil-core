@@ -21,6 +21,37 @@ pub fn explain(e: &Error) -> String {
     by_text(&text.to_ascii_lowercase()).map(str::to_string).unwrap_or_else(|| format!("{}: {}", t("Ошибка", "Error"), short(&text)))
 }
 
+pub fn passing(e: &Error) -> bool {
+    use io::ErrorKind::*;
+    match e {
+        Error::Config(_) | Error::Unsupported(_) => return false,
+        Error::Io(io) if by_kind(io).is_some() => return io.kind() != PermissionDenied,
+        _ => {}
+    }
+    let text = e.to_string().to_ascii_lowercase();
+    let wrong = [
+        "reality authentication failed",
+        "certificate verification failed",
+        "badcertificate",
+        "unknownissuer",
+        "unsupported parameters",
+        "tls alert",
+        "record too long",
+        "unexpected record",
+        "bad record",
+        "decrypt failed",
+        "hysteria: auth failed",
+        "no response header",
+        "no http response",
+        "not select h2",
+        "header-custom",
+        "websocket: bad handshake",
+        "httpupgrade: unrecognized reply",
+        " 404",
+    ];
+    !wrong.iter().any(|w| text.contains(w)) && by_text(&text).is_some()
+}
+
 fn by_kind(e: &io::Error) -> Option<&'static str> {
     use io::ErrorKind::*;
     Some(match e.kind() {
@@ -48,6 +79,11 @@ fn by_text(text: &str) -> Option<&'static str> {
         )
     } else if has("certificate verification failed") || has("badcertificate") || has("unknownissuer") {
         t("Сертификат сервера не прошёл проверку", "Server certificate verification failed")
+    } else if has("unsupported parameters") {
+        t(
+            "Сервер ответил старым или чужим TLS: неверный адрес, порт или SNI",
+            "The server answered with old or foreign TLS: wrong address, port or SNI",
+        )
     } else if has("tls alert") {
         t("Сервер отказал в TLS: неверный SNI или отпечаток", "The server rejected TLS: wrong SNI or fingerprint")
     } else if has("record too long") || has("unexpected record") || has("bad record") {
@@ -69,6 +105,8 @@ fn by_text(text: &str) -> Option<&'static str> {
             "Сервер закрыл соединение без ответа: неверный UUID/пароль или сервер не выпускает в интернет",
             "The server closed the connection without answering: wrong UUID/password or the server has no internet access",
         )
+    } else if has("header-custom: the server answered") {
+        t("Маска не подошла: сервер ответил другим заголовком", "The mask did not match: the server sent a different header")
     } else if has("not select h2") {
         t("Сервер не поддерживает HTTP/2 (XHTTP/gRPC)", "The server does not support HTTP/2 (XHTTP/gRPC)")
     } else if has("websocket: bad handshake") || has("httpupgrade: unrecognized reply") || has("http ") && has(" 404") {
@@ -104,6 +142,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_trouble_that_can_pass_is_worth_another_try() {
+        let kind = |k| passing(&Error::Io(io::Error::from(k)));
+        assert!(kind(io::ErrorKind::TimedOut) && kind(io::ErrorKind::ConnectionRefused) && kind(io::ErrorKind::NetworkUnreachable));
+        assert!(!kind(io::ErrorKind::PermissionDenied));
+        let text = |t: &str| passing(&Error::Io(io::Error::other(t.to_string())));
+        for t in ["tls: protocol violation: connection closed during handshake", "failed to lookup address", "operation timed out", crate::ping::SLOW] {
+            assert!(text(t), "{t}");
+        }
+        for t in ["tls: REALITY authentication failed", "vless: no response header", "hysteria: auth failed", "tls alert: x", "weird thing"] {
+            assert!(!text(t), "{t}");
+        }
+        assert!(!passing(&Error::Config("x".into())));
+    }
+
+    #[test]
     fn phrases() {
         let io = |k| Error::Io(io::Error::from(k));
         assert!(explain(&io(io::ErrorKind::TimedOut)).starts_with("Таймаут"));
@@ -118,6 +171,8 @@ mod tests {
         assert!(explain(&Error::Io(io::Error::other("weird thing"))).starts_with("Ошибка: "));
         let slow = Error::Io(io::Error::other(format!("{}: 9000 of 32768 bytes in 3000 ms", crate::ping::SLOW)));
         assert!(explain(&slow).starts_with("Слишком медленно"));
+        let old = Error::Io(io::Error::other("tls: server negotiated unsupported parameters: REALITY requires TLS 1.3"));
+        assert!(explain(&old).starts_with("Сервер ответил старым"));
         let udp = Error::Unsupported("tcp ping of udp protocol".into());
         assert_eq!(explain(&udp), "TCP-пинг не подходит для UDP-протокола");
         crate::lang::set_english(true);

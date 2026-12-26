@@ -216,6 +216,84 @@ fn memory_is_capped_by_the_permission() {
 }
 
 #[test]
+fn checks_reuse_the_running_tunnel() {
+    use crate::engine::Engine;
+    use crate::ping::{Mode, ping_with};
+
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let plugin = install_wat(
+        &format!(
+            r#"{EXPORTS} (func (export "rn_init") (result i32) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#
+        ),
+        json!({ "kind": "tunnel" }),
+    );
+    let server = |port| profile("watproto", json!({ "address": "203.0.113.1", "port": port }));
+    let probe = |p: rv_config::Profile| async move {
+        let err = ping_with(&p, Mode::Proxy, None, Duration::from_millis(100)).await.unwrap_err();
+        assert!(matches!(err, crate::Error::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut), "{err}");
+    };
+    let away = |p| async move { tokio::task::spawn_blocking(move || run(probe(p))).await.unwrap() };
+    let starts = || plugin.diag.starts.load(Relaxed);
+    let up = |e: &Engine| {
+        let Proxy::Plugin(o) = &*e.default_proxy().unwrap() else { panic!() };
+        o.instance().unwrap()
+    };
+    run(async {
+        let p = server(443);
+        let first = Engine::new(&p, &Default::default(), None, &Default::default()).unwrap();
+        let old = up(&first);
+        let n = starts();
+        away(p.clone()).await;
+        probe(p.clone()).await;
+        assert_eq!(starts(), n, "a check from any thread goes through the running tunnel");
+        away(server(444)).await;
+        assert_eq!(starts(), n + 1, "another server is checked on its own");
+
+        let second = Engine::new(&p, &Default::default(), None, &Default::default()).unwrap();
+        let new = up(&second);
+        assert!(!Rc::ptr_eq(&old, &new) && old.dead(), "a restarted engine takes the key over");
+        let n = starts();
+        away(p.clone()).await;
+        assert_eq!(starts(), n);
+
+        drop((first, second, old));
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(new.dead(), "nobody holds the tunnel any more");
+        away(p).await;
+        assert_eq!(starts(), n + 1);
+    });
+}
+
+#[test]
+fn chains_share_one_tunnel() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let plugin = install_wat(
+        &format!(
+            r#"{EXPORTS} (func (export "rn_init") (result i32) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#
+        ),
+        json!({ "kind": "tunnel" }),
+    );
+    let exit = |tag: &str| {
+        json!({ "tag": tag, "protocol": "socks", "settings": { "servers": [{ "address": "203.0.113.9", "port": 1080 }] },
+            "streamSettings": { "sockopt": { "dialerProxy": "entry" } } })
+    };
+    let text = json!({ "outbounds": [exit("a"), exit("b"),
+        { "tag": "entry", "protocol": "watproto", "settings": { "address": "203.0.113.1", "port": 443 } }] });
+    let p = rv_config::parse_subscription(&text.to_string()).unwrap().remove(0);
+    run(async {
+        let n = plugin.diag.starts.load(Relaxed);
+        let building = live::engine();
+        let both = ["a", "b"].map(|t| Proxy::build(&p, t, None).unwrap());
+        drop(building);
+        for x in &both {
+            let r = tokio::time::timeout(Duration::from_millis(100), x.connect(rv_vless::Address::Ipv4([1, 1, 1, 1]), 80)).await;
+            assert!(r.is_err());
+        }
+        assert_eq!(plugin.diag.starts.load(Relaxed), n + 1);
+    });
+}
+
+#[test]
 fn protocols_need_an_enabled_plugin() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     install_wat(
@@ -290,7 +368,7 @@ fn testplug() -> Option<Vec<u8>> {
     match std::fs::read(path.join("rynet_testplug.wasm")) {
         Ok(b) => Some(b),
         Err(_) => {
-            eprintln!("skipped: build plugins first (core/verify/plugins.sh)");
+            eprintln!("skipped: plugins are not built");
             None
         }
     }
@@ -451,7 +529,7 @@ fn plugin_file(name: &str) -> Option<Vec<u8>> {
 
 fn interop(server_env: &str, plugins: &[&str]) -> Option<(String, u16)> {
     let Some(addr) = std::env::var(server_env).ok() else {
-        eprintln!("skipped: {server_env} is not set (core/verify/plugins.sh)");
+        eprintln!("skipped: {server_env} is not set");
         return None;
     };
     let dir = fresh_dir();
@@ -570,7 +648,7 @@ fn naive_talks_to_sing_box() {
 fn amneziawg_talks_to_amneziawg_go() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(cfg) = std::env::var("RYNET_AWG") else {
-        eprintln!("skipped: RYNET_AWG is not set (core/verify/plugins.sh)");
+        eprintln!("skipped: RYNET_AWG is not set");
         return;
     };
     let cfg: Value = serde_json::from_str(&cfg).unwrap();
@@ -617,6 +695,67 @@ fn amneziawg_talks_to_amneziawg_go() {
     });
     let p = by_id("dev.rynet.amneziawg").unwrap();
     assert_eq!(p.diag.traps.load(Relaxed), 0, "{}", logs("dev.rynet.amneziawg"));
+}
+
+#[test]
+fn wireguard_tunnel_survives_checks_and_a_foreign_session() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(cfg) = std::env::var("RYNET_AWG") else {
+        eprintln!("skipped: RYNET_AWG is not set");
+        return;
+    };
+    let cfg: Value = serde_json::from_str(&cfg).unwrap();
+    let dir = fresh_dir();
+    assert!(init(&dir).is_empty());
+    install(&plugin_file("awg").expect("plugin awg is not built"), Vec::new()).unwrap();
+    let server = |mtu: u32| {
+        profile(
+            "wireguard",
+            json!({ "server": cfg["server"], "server_port": cfg["wg_port"], "private_key": cfg["client_private"], "peer_public_key": cfg["server_public"],
+                "pre_shared_key": cfg["psk"], "local_address": ["10.7.0.2/32"], "dns": ["10.7.0.1"], "mtu": mtu }),
+        )
+    };
+    async fn echo(s: &mut crate::BoxStream, n: u8) -> Duration {
+        let t = std::time::Instant::now();
+        s.write_all(&[n; 100]).await.unwrap();
+        let mut got = [0u8; 100];
+        tokio::time::timeout(Duration::from_secs(60), s.read_exact(&mut got)).await.expect("the tunnel hangs").unwrap();
+        assert_eq!(got, [n; 100]);
+        t.elapsed()
+    }
+    let dest = || rv_vless::Address::Ipv4([10, 7, 0, 1]);
+    let away = |p: rv_config::Profile| async move {
+        tokio::task::spawn_blocking(move || {
+            run(async {
+                let proxy = Proxy::build(&p, "proxy", None).unwrap();
+                let mut s = proxy.connect(rv_vless::Address::Ipv4([10, 7, 0, 1]), 7).await.unwrap();
+                echo(&mut s, 9).await;
+                let big: Vec<u8> = (0..1_000_000u32).map(|i| (i % 239) as u8).collect();
+                let (mut r, mut w) = tokio::io::split(s);
+                let mut got = vec![0u8; big.len()];
+                let (a, b) = tokio::join!(w.write_all(&big), r.read_exact(&mut got));
+                a.unwrap();
+                b.unwrap();
+                assert!(got == big);
+            })
+        })
+        .await
+        .unwrap()
+    };
+    run(async {
+        let building = live::engine();
+        let proxy = Proxy::build(&server(1420), "proxy", None).unwrap();
+        drop(building);
+        let mut s = proxy.connect(dest(), 7).await.unwrap();
+        echo(&mut s, 1).await;
+        away(server(1420)).await;
+        let quick = echo(&mut s, 2).await;
+        assert!(quick < Duration::from_secs(1), "the check moved the session: {quick:?}");
+        away(server(1400)).await;
+        let healed = echo(&mut s, 3).await;
+        eprintln!("after a foreign session: {healed:?}");
+        assert!(healed < Duration::from_secs(45), "{healed:?}");
+    });
 }
 
 async fn obfs_echo_server(tls: bool) -> u16 {
@@ -754,7 +893,7 @@ fn simple_obfs_is_a_stream_transport_for_any_protocol() {
 fn wireguard_rides_a_turn_relay() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (Ok(awg), Ok(turn)) = (std::env::var("RYNET_AWG"), std::env::var("RYNET_TURN")) else {
-        eprintln!("skipped: RYNET_AWG and RYNET_TURN are needed (core/verify/plugins.sh)");
+        eprintln!("skipped: RYNET_AWG and RYNET_TURN are needed");
         return;
     };
     let awg: Value = serde_json::from_str(&awg).unwrap();

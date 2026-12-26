@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -564,19 +564,7 @@ pub fn down() {
     PHYSICAL_IFINDEX.store(0, Ordering::Relaxed);
 }
 
-pub struct FdGuard(Option<OwnedFd>);
-
-impl FdGuard {
-    pub fn new(fd: RawFd) -> Self {
-        Self(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
-    }
-
-    pub fn release(mut self) {
-        if let Some(fd) = self.0.take() {
-            let _ = fd.into_raw_fd();
-        }
-    }
-}
+pub use crate::fd::FdGuard;
 
 #[cfg(test)]
 mod tests {

@@ -30,6 +30,7 @@ pub enum Fingerprint {
     Qq,
     Chrome120,
     Chrome131,
+    Chrome155,
     Firefox120,
     Ios13,
     Edge106,
@@ -72,11 +73,12 @@ pub enum Fingerprint {
 }
 
 impl Fingerprint {
-    const ALL: [Fingerprint; 11] = [
+    const ALL: [Fingerprint; 12] = [
         Self::Firefox120,
         Self::Chrome120,
         Self::Chrome131,
         Self::Chrome,
+        Self::Chrome155,
         Self::Firefox,
         Self::Safari,
         Self::Ios,
@@ -89,7 +91,7 @@ impl Fingerprint {
     pub fn from_xray(name: &str) -> Option<Self> {
         let n = name.to_ascii_lowercase();
         let family = match n.as_str() {
-            "hellochrome_auto" | "hellochrome_133" => "chrome",
+            "hellochrome_auto" | "chrome" => "hellochrome_155",
             "hellofirefox_auto" | "hellofirefox_148" => "firefox",
             "hellosafari_auto" | "hellosafari_26_3" => "safari",
             "helloios_auto" | "helloios_14" => "ios",
@@ -98,7 +100,8 @@ impl Fingerprint {
             _ => &n,
         };
         Some(match family {
-            "" | "chrome" => Self::Chrome,
+            "" | "hellochrome_155" => Self::Chrome155,
+            "hellochrome_133" => Self::Chrome,
             "firefox" => Self::Firefox,
             "safari" => Self::Safari,
             "ios" => Self::Ios,
@@ -151,6 +154,10 @@ impl Fingerprint {
             "random" => Self::random(),
             _ => return None,
         })
+    }
+
+    pub fn offers_hybrid_share(self) -> bool {
+        hello::offers_hybrid(self)
     }
 
     pub fn uses_configured_alpn(self) -> bool {
@@ -225,6 +232,18 @@ pub struct ClientConfig {
     pub verify: Verify,
 }
 
+impl ClientConfig {
+    pub fn chrome(server_name: &str, alpn: &[&[u8]]) -> Arc<Self> {
+        Arc::new(Self {
+            server_name: server_name.to_string(),
+            alpn: alpn.iter().map(|p| p.to_vec()).collect(),
+            alpn_override: true,
+            fingerprint: Fingerprint::Chrome,
+            verify: Verify::WebPki,
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]
@@ -249,6 +268,18 @@ pub enum Error {
     RealityAuth,
     #[error("REALITY ML-DSA-65 verification failed: {0}")]
     RealityMldsa65(&'static str),
+}
+
+pub fn go_http2() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder
+        .enable_push(false)
+        .initial_window_size(4 << 20)
+        .initial_connection_window_size((1 << 30) + 65535)
+        .max_frame_size(1 << 20)
+        .max_header_list_size(10 << 20)
+        .window_refresh(h2::WindowRefresh::GoMin);
+    builder
 }
 
 pub type Background = fn(Pin<Box<dyn std::future::Future<Output = ()>>>);

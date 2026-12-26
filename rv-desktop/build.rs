@@ -24,6 +24,8 @@ fn main() {
         return;
     }
     for (name, about) in [("rynet-core", "ryNet VPN core"), ("rynet-cli", "ryNet CLI"), ("veil-core", "Veil VPN core")] {
-        println!("cargo:rustc-link-arg-bin={name}={}", winres::build(name, about, &version));
+        if let Some(res) = winres::build(name, about, &version) {
+            println!("cargo:rustc-link-arg-bin={name}={res}");
+        }
     }
 }

@@ -3,11 +3,32 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-const ROTATE_AT: u64 = 16 << 20;
+const ROTATE_AT: u64 = 4 << 20;
+const FLUSH_AFTER: Duration = Duration::from_secs(3);
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static FLUSHER: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
+
+fn flush_later() {
+    if DIRTY.swap(true, Relaxed) {
+        return;
+    }
+    let tx = FLUSHER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let _ = std::thread::Builder::new().name("rv-log-flush".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                std::thread::sleep(FLUSH_AFTER);
+                DIRTY.store(false, Relaxed);
+                flush();
+            }
+        });
+        tx
+    });
+    let _ = tx.try_send(());
+}
 
 struct Sink {
     w: BufWriter<File>,
@@ -35,18 +56,23 @@ impl Log for Journal {
         if !self.enabled(r.metadata()) {
             return;
         }
+        let line = format!("{} {} {}: {}\n", timestamp(SystemTime::now()), r.level(), r.target(), r.args());
+        if r.level() <= Level::Warn {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
         if !self.verbose.load(Relaxed) {
             return;
         }
         let mut g = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sink) = g.as_mut() else { return };
-        let line = format!("{} {} {}: {}\n", timestamp(SystemTime::now()), level(r.level()), r.target(), r.args());
         if sink.w.write_all(line.as_bytes()).is_err() {
             return;
         }
         sink.written += line.len() as u64;
         if r.level() <= Level::Warn {
             let _ = sink.w.flush();
+        } else {
+            flush_later();
         }
         if sink.written >= ROTATE_AT {
             let _ = sink.w.flush();
@@ -61,16 +87,6 @@ impl Log for Journal {
         if let Some(s) = self.file.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let _ = s.w.flush();
         }
-    }
-}
-
-fn level(l: Level) -> char {
-    match l {
-        Level::Error => 'E',
-        Level::Warn => 'W',
-        Level::Info => 'I',
-        Level::Debug => 'D',
-        Level::Trace => 'T',
     }
 }
 

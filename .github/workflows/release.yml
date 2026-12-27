@@ -59,6 +59,7 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir -p dist
+          cp LICENSE TRADEMARKS.md THIRD_PARTY_LICENSES.txt target/jniLibs/
           (cd target/jniLibs && zip -r -X "$GITHUB_WORKSPACE/dist/veil-core-android-jniLibs.zip" .)
           unzip -l dist/veil-core-android-jniLibs.zip
 
@@ -86,6 +87,7 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir -p dist
+          cp LICENSE TRADEMARKS.md THIRD_PARTY_LICENSES.txt target/VeilCore.xcframework/
           (cd target && zip -r -X "$GITHUB_WORKSPACE/dist/veil-core-ios-xcframework.zip" VeilCore.xcframework)
           ls -lh dist/
 
@@ -144,14 +146,17 @@ jobs:
     needs: [build-macos, build-android, build-ios, build-linux, build-windows]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Checksums
+      - name: Include license notices & checksums
         run: |
+          cp LICENSE TRADEMARKS.md THIRD_PARTY_LICENSES.txt dist/
           chmod +x dist/veil-core-darwin-* dist/veil-core-linux-*
           (cd dist && sha256sum \
             veil-core-darwin-arm64 \
@@ -175,4 +180,7 @@ jobs:
             dist/veil-core-windows-x86_64.exe
             dist/veil-core-android-jniLibs.zip
             dist/veil-core-ios-xcframework.zip
+            dist/LICENSE
+            dist/TRADEMARKS.md
+            dist/THIRD_PARTY_LICENSES.txt
             dist/SHA256SUMS

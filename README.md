@@ -135,3 +135,5 @@ HTTP/SOCKS5 (user `veil`), a second TUN descriptor for packet forwarding, or
 
 Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
 Original core architecture and protocol implementations © [@yzewe](https://github.com/yzewe) ([ryNet](https://github.com/yzewe/ryNet)).
+Third-party dependency notices are listed in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) (regenerated via `scripts/generate-third-party-licenses.py`).
+Brand and logo usage is governed by [TRADEMARKS.md](TRADEMARKS.md).

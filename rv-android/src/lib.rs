@@ -207,6 +207,7 @@ fn start_inner(
     };
     let tcp_stack = cfg.stack;
     let proxy_port = opts_json.get("proxyPort").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok()).unwrap_or(10808);
+    let local_proxy_port = opts_json.get("localProxyPort").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<i32, String>>();
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exit_watch =
@@ -309,10 +310,24 @@ fn start_inner(
                 };
                 local.block_on(&rt, serve_proxy(proxied, proxy_port, stop_rx, ready))
             } else {
+                let (proxy_stop_tx, proxy_stop_rx) = oneshot::channel();
+                let local_proxy = (local_proxy_port > 0).then(|| {
+                    let h = proxied.clone();
+                    local.spawn_local(async move {
+                        if let Err(e) = serve_proxy(h, local_proxy_port, proxy_stop_rx, |_| {}).await {
+                            tracing::warn!(target: "rv::core", "local proxy 127.0.0.1:{local_proxy_port}: {e}");
+                        }
+                    })
+                });
                 let ready = move |r: std::io::Result<()>| {
                     let _ = ready_tx.send(r.map(|_| tid).map_err(|e| format!("tun: {e}")));
                 };
-                local.block_on(&rt, rv_tun::run(cfg, handler, stop_rx, ready))
+                let res = local.block_on(&rt, rv_tun::run(cfg, handler, stop_rx, ready));
+                let _ = proxy_stop_tx.send(());
+                if let Some(task) = local_proxy {
+                    task.abort();
+                }
+                res
             };
             if let Err(e) = &r {
                 tracing::error!("tun stack: {e}");

@@ -58,7 +58,7 @@ fn is_structural_outbound(ob: &Value) -> bool {
 
 /// Merge top-level `shared_outbounds` and `shared_balancers` into a single
 /// profile without mutating the original or duplicating tags the profile
-/// already defines (e.g. per-profile `chain-entry` / `yggdrasil` helpers).
+/// already defines (e.g. per-profile `chain-entry` helper).
 fn merge_shared_profile<'a>(profile_val: &'a Value, shared: &SharedConfig) -> Cow<'a, Value> {
     if shared.outbounds.is_empty() && shared.balancers.is_empty() {
         return Cow::Borrowed(profile_val);

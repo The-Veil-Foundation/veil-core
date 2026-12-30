@@ -5,11 +5,10 @@ version.workspace = true
 license.workspace = true
 
 [features]
-default = ["anytls", "tuic", "wireguard", "yggdrasil"]
+default = ["anytls", "tuic", "wireguard"]
 anytls = ["rv-core/anytls"]
 tuic = ["rv-core/tuic"]
 wireguard = ["rv-core/wireguard"]
-yggdrasil = ["rv-core/yggdrasil"]
 low-memory = ["rv-core/low-memory"]
 plugins = ["rv-core/plugins"]
 

@@ -18,11 +18,10 @@ name = "veil-core"
 path = "src/veil_core.rs"
 
 [features]
-default = ["anytls", "tuic", "wireguard", "yggdrasil"]
+default = ["anytls", "tuic", "wireguard"]
 anytls = ["rv-core/anytls"]
 tuic = ["rv-core/tuic"]
 wireguard = ["rv-core/wireguard"]
-yggdrasil = ["rv-core/yggdrasil"]
 plugins = ["rv-core/plugins"]
 low-memory = ["rv-core/low-memory"]
 

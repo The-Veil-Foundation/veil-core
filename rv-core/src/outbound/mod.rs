@@ -13,8 +13,6 @@ pub mod vless_enc;
 pub mod vmess;
 #[cfg(feature = "wireguard")]
 pub mod wireguard;
-#[cfg(feature = "yggdrasil")]
-pub mod yggdrasil;
 
 use std::io;
 use std::net::SocketAddr;
@@ -43,8 +41,6 @@ pub enum Proxy {
     AnyTls(Rc<anytls::Client>),
     #[cfg(feature = "wireguard")]
     WireGuard(Rc<wireguard::Client>),
-    #[cfg(feature = "yggdrasil")]
-    Yggdrasil(Rc<yggdrasil::Client>),
     Shadowsocks(shadowsocks::ShadowsocksOutbound),
     #[cfg(feature = "plugins")]
     Plugin(crate::plugin::outbound::PluginOutbound),
@@ -92,10 +88,6 @@ impl Proxy {
             }
             #[cfg(not(feature = "wireguard"))]
             OutboundKind::WireGuard(_) => Err(Error::Unsupported("wireguard: disabled at compile time (enable `wireguard` feature)".into())),
-            #[cfg(feature = "yggdrasil")]
-            OutboundKind::Yggdrasil(y) => Ok(Self::Yggdrasil(yggdrasil::Client::new(profile, ob, y, protect)?)),
-            #[cfg(not(feature = "yggdrasil"))]
-            OutboundKind::Yggdrasil(_) => Err(Error::Unsupported("yggdrasil: disabled at compile time (enable `yggdrasil` feature)".into())),
             OutboundKind::Shadowsocks(s) => Ok(Self::Shadowsocks(shadowsocks::ShadowsocksOutbound::new(profile, ob, s, protect)?)),
             #[cfg(feature = "plugins")]
             OutboundKind::Plugin { protocol, settings } => {
@@ -123,8 +115,6 @@ impl Proxy {
             Self::AnyTls(a) => a.connect(dest, port).await,
             #[cfg(feature = "wireguard")]
             Self::WireGuard(w) => w.connect(dest, port).await,
-            #[cfg(feature = "yggdrasil")]
-            Self::Yggdrasil(y) => y.connect(dest, port).await,
             Self::Shadowsocks(s) => s.connect(dest, port).await,
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.connect(dest, port).await,
@@ -142,8 +132,6 @@ impl Proxy {
             Self::AnyTls(_) => true,
             #[cfg(feature = "wireguard")]
             Self::WireGuard(_) => true,
-            #[cfg(feature = "yggdrasil")]
-            Self::Yggdrasil(_) => true,
             Self::Shadowsocks(s) => s.udp_allowed(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.udp_allowed(),
@@ -163,8 +151,6 @@ impl Proxy {
             Self::AnyTls(a) => a.reset(),
             #[cfg(feature = "wireguard")]
             Self::WireGuard(w) => w.reset(),
-            #[cfg(feature = "yggdrasil")]
-            Self::Yggdrasil(y) => y.reset(),
             Self::Shadowsocks(s) => s.stream().reset(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.reset(),
@@ -205,8 +191,6 @@ impl Proxy {
             Self::AnyTls(a) => a.udp_session(first, rx, reply).await,
             #[cfg(feature = "wireguard")]
             Self::WireGuard(w) => w.udp_session(first, rx, reply).await,
-            #[cfg(feature = "yggdrasil")]
-            Self::Yggdrasil(y) => y.udp_session(first, rx, reply).await,
             Self::Shadowsocks(s) => s.udp_session(first, rx, reply).await,
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.udp_session(first, rx, reply).await,
@@ -345,11 +329,6 @@ mod read_buffer_tests {
                 "wireguard",
                 cfg!(feature = "wireguard"),
                 r#"{"outbounds":[{"tag":"p","protocol":"wireguard","settings":{"server":"127.0.0.1","server_port":51820,"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peer_public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}}]}"#,
-            ),
-            (
-                "yggdrasil",
-                cfg!(feature = "yggdrasil"),
-                r#"{"outbounds":[{"tag":"p","protocol":"yggdrasil","settings":{"peers":["tcp://127.0.0.1:1234"]}}]}"#,
             ),
         ];
         for (name, enabled, raw) in cases {

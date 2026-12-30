@@ -13,13 +13,12 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 
 - **`veil-core` CLI binary** (`rv-desktop/src/veil_core.rs`): `version`, `run -c <config.json>`, `ping -c <ping.json>`, and a loopback Clash-compatible Control API (`/version`, `/proxies`, `PUT /proxies/proxy` hot-swap, `/traffic`, `/connections`).
 - **Native macOS TUN (`utun`) & Darwin `libproc` per-process routing** (`tun_macos.rs`, `owner_macos.rs`): split-default routes, `-ifscope` physical interface protection (`IP_BOUND_IF`/`IPV6_BOUND_IF`), DNS save/restore with upstream DNS caching.
-- **Native outbounds for TUIC v5, AnyTLS, WireGuard, and Yggdrasil** (enabled by default in `rv-core` and individually toggleable via Cargo features `tuic`, `anytls`, `wireguard`, `yggdrasil`):
+- **Native outbounds for TUIC v5, AnyTLS, and WireGuard** (enabled by default in `rv-core` and individually toggleable via Cargo features `tuic`, `anytls`, `wireguard`):
   - **TUIC v5** (`rv-core/src/outbound/tuic.rs`): QUIC (`quinn`), TLS keying material exporter (`Authenticate`), TCP `Connect`, UDP `native` (with fragmentation/reassembly) and `quic` relay modes, `Dissociate`.
   - **AnyTLS** (`rv-core/src/outbound/anytls.rs`): TLS/REALITY multiplexed stream framing (`SYN`/`PSH`/`FIN`/`SETTINGS`/`SYNACK`/`HEART_*`) and UoT v2 UDP.
   - **WireGuard** (`rv-core/src/outbound/wireguard.rs`): pure-Rust Noise_IKpsk2 (`x25519-dalek` + `blake2` + `ring` ChaCha20-Poly1305 + PSK + `reserved` bytes + keepalive/rekey) over an embedded `smoltcp` userspace IP stack.
-  - **Yggdrasil v0.5** (`rv-core/src/outbound/yggdrasil.rs`): native Ironwood mesh (`tcp`/`tls`/`ws`/`wss`/`quic` peers, `200::/7` via `smoltcp`, `dialerProxy` chaining).
 - **On-demand streaming `geosite.dat` / `geoip.dat` loading** (`rv_core::geodat::load_dat_dir`): decodes only the categories/countries referenced by active rules from `geo_dir`.
-- **Low-memory / router profile (`low-memory` feature)**: reduces non-zero-copy TCP relay pipe buffers from `64 KiB` (desktop) to `16 KiB` (automatically enabled on iOS and Android), and `--no-default-features` strips `smoltcp`, `petrified`, `yggdrasil-proto`, `hex`, and the optional native outbounds.
+- **Low-memory / router profile (`low-memory` feature)**: reduces non-zero-copy TCP relay pipe buffers from `64 KiB` (desktop) to `16 KiB` (automatically enabled on iOS and Android), and `--no-default-features` strips `smoltcp` and the optional native outbounds.
 
 ## Supported Protocols
 
@@ -34,7 +33,6 @@ Unified, lightweight Rust VPN & proxy core powering [Veil](https://github.com/Th
 | TUIC v5 (QUIC, BBR/NewReno) | yes | native (fragmented) & QUIC streams |
 | AnyTLS (TLS / REALITY, multiplexed streams) | yes | UoT v2 |
 | WireGuard (Noise_IKpsk2, PSK, `reserved` bytes, embedded `smoltcp`) | yes | yes |
-| Yggdrasil (v0.5 Ironwood, `tcp`/`tls`/`ws`/`wss`/`quic` peers, `200::/7` via `smoltcp`, `dialerProxy`) | yes | yes |
 | SOCKS5 / SOCKS4 / SOCKS4a | yes | UDP ASSOCIATE (SOCKS5) |
 | HTTP / HTTPS proxy | CONNECT (HTTP/1.1) | — |
 

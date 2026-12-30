@@ -71,12 +71,6 @@ def main() -> int:
         "- rustls 0.23.45 (Apache-2.0 OR ISC OR MIT)",
         "- tokio 1.53.1 (MIT)",
         "",
-        "Special-License Crates",
-        "----------------------",
-        "- yggdrasil-proto — LGPL-3.0 with Static/Dynamic Linking Exception",
-        "  (see upstream LICENSE in crate archive)",
-        "- petrified — MPL-2.0",
-        "",
         f"Rust Crate Dependencies ({len(packages)} packages)",
         "--------------------------------------------------",
     ]

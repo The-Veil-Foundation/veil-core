@@ -184,16 +184,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blake2b_simd"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
-dependencies = [
- "arrayvec",
- "constant_time_eq",
-]
-
-[[package]]
 name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -438,7 +428,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "curve25519-dalek-derive",
- "digest",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -558,28 +547,6 @@ dependencies = [
  "rfc6979",
  "signature",
  "spki",
- "zeroize",
-]
-
-[[package]]
-name = "ed25519"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
-dependencies = [
- "signature",
-]
-
-[[package]]
-name = "ed25519-dalek"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
-dependencies = [
- "curve25519-dalek",
- "ed25519",
- "sha2",
- "subtle",
  "zeroize",
 ]
 
@@ -1267,20 +1234,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "petrified"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "584a76c71ee0ac857d3c0c468c8082996c9343a0f214ab920bd33d73ca987c42"
-dependencies = [
- "curve25519-dalek",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "poly1305",
- "salsa20",
- "sha2",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1294,16 +1247,6 @@ checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
 dependencies = [
  "der",
  "spki",
-]
-
-[[package]]
-name = "poly1305"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
-dependencies = [
- "cpufeatures",
- "universal-hash",
 ]
 
 [[package]]
@@ -1598,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "rv-android"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "android_logger",
  "base64",
@@ -1620,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "rv-cli"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "rv-config",
@@ -1632,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "rv-config"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64",
  "hex",
@@ -1644,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "rv-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "aes",
  "base64",
@@ -1657,12 +1600,10 @@ dependencies = [
  "ctr",
  "flate2",
  "h2",
- "hex",
  "http",
  "md-5",
  "ml-dsa",
  "ml-kem",
- "petrified",
  "quinn",
  "quinn-proto",
  "regex-lite",
@@ -1690,19 +1631,18 @@ dependencies = [
  "wasmi",
  "wat",
  "x25519-dalek",
- "yggdrasil-proto",
 ]
 
 [[package]]
 name = "rv-dbus"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rv-desktop"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64",
  "libc",
@@ -1730,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "rv-host"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64",
  "libc",
@@ -1748,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "rv-ios"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "libc",
  "log",
@@ -1766,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "rv-net"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bytes",
  "h2",
@@ -1783,11 +1723,11 @@ dependencies = [
 
 [[package]]
 name = "rv-plugin-abi"
-version = "0.2.8"
+version = "0.2.9"
 
 [[package]]
 name = "rv-rules"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "aho-corasick",
  "regex-lite",
@@ -1798,21 +1738,21 @@ dependencies = [
 
 [[package]]
 name = "rv-service"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rv-stats"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rv-tls"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "aes",
  "brotli-decompressor",
@@ -1843,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "rv-tray"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "libc",
  "rv-dbus",
@@ -1852,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "rv-tun"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "libc",
  "rv-stats",
@@ -1863,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "rv-vless"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bytes",
  "rand",
@@ -1876,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "rv-xhttp"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "async-compression",
  "base64",
@@ -1892,16 +1832,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "salsa20"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
-dependencies = [
- "cfg-if",
- "cipher",
 ]
 
 [[package]]
@@ -1975,8 +1905,6 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
- "foldhash 0.2.0",
- "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -2417,16 +2345,6 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "universal-hash"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
-dependencies = [
- "crypto-common",
- "ctutils",
-]
 
 [[package]]
 name = "untrusted"
@@ -2884,19 +2802,6 @@ checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
 dependencies = [
  "bit-vec",
  "time",
-]
-
-[[package]]
-name = "yggdrasil-proto"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e09713305ce633ac25dfd823bb924898fe2cfee5a5ab0a505117ad8bcb605a5"
-dependencies = [
- "blake2b_simd",
- "hex",
- "petrified",
- "serde",
- "serde_json",
 ]
 
 [[package]]

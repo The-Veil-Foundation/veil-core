@@ -5,6 +5,7 @@ members = ["rv-plugin-abi", "rv-config", "rv-tls", "rv-net", "rv-vless", "rv-cor
 [workspace.package]
 edition = "2024"
 version = "0.2.9"
+authors = ["The Veil Foundation"]
 license = "GPL-3.0-or-later"
 
 [profile.release]
